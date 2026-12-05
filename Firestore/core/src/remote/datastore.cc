@@ -349,6 +349,8 @@ void Datastore::RunAggregateQueryWithCredentials(
             max_count = val->integer_value;
           }
         }
+        // Count aggregates expose scanned index count directly (1 read per
+        // 1,000 entries); sum/avg-only responses omit it, so 1 is the minimum.
         int32_t billed_reads =
             max_count > 0 ? static_cast<int32_t>((max_count + 999) / 1000) : 1;
         EmitReadEvent("oneshot_target_sent", query_path, 1,
