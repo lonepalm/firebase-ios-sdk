@@ -312,6 +312,33 @@ NS_SWIFT_NAME(Firestore)
 + (nullable NSDictionary<NSString *, NSNumber *> *)retro_currentSnapshotDeliveryDiagnostic
     NS_SWIFT_NAME(retro_currentSnapshotDeliveryDiagnostic());
 
+/**
+ * Retro-only wire-level read event tracking. Invoked off the main thread on the Firestore worker
+ * queue; handlers should be thread-safe and non-blocking. Nil disables collection.
+ */
++ (void)retro_setReadEventHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *event))handler
+    NS_SWIFT_NAME(retro_setReadEventHandler(_:));
+
+/**
+ * Retro-only Firestore error reporting. Delivery is on the main queue. Nil disables collection.
+ */
++ (void)retro_setErrorEventHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *event))handler
+    NS_SWIFT_NAME(retro_setErrorEventHandler(_:));
+
+/**
+ * Retro-only admin listener lifecycle/latency diagnostics (including cache->server transitions
+ * without requiring includeMetadataChanges). Set on main thread; delivery is on the main queue.
+ */
++ (void)retro_setListenerDiagnosticHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *event))handler
+    NS_SWIFT_NAME(retro_setListenerDiagnosticHandler(_:));
+
+/** Retro-only snapshot of active remote listener paths grouped into @"query" and @"document". */
++ (NSDictionary<NSString *, NSArray<NSString *> *> *)retro_activeListenerPaths
+    NS_SWIFT_NAME(retro_activeListenerPaths());
+
 #pragma mark - Network
 
 /**

@@ -58,7 +58,10 @@ class QueryListener {
                 ListenOptions options,
                 ViewSnapshotSharedListener&& listener);
 
-  virtual ~QueryListener() = default;
+  virtual ~QueryListener();
+
+  void RegisterTracking();
+  void UnregisterTracking();
 
   QueryOrPipeline& query() {
     return query_;
@@ -95,6 +98,7 @@ class QueryListener {
                                model::OnlineState online_state) const;
   bool ShouldRaiseEvent(const ViewSnapshot& snapshot) const;
   void RaiseInitialEvent(const ViewSnapshot& snapshot);
+  void EmitDiagnosticSnapshot(const ViewSnapshot& snapshot);
 
   QueryOrPipeline query_;
   ListenOptions options_;
@@ -116,6 +120,10 @@ class QueryListener {
   model::OnlineState online_state_ = model::OnlineState::Unknown;
 
   absl::optional<ViewSnapshot> snapshot_;
+
+  bool registered_active_ = false;
+  uint64_t diagnostic_listener_id_ = 0;
+  uint64_t diagnostic_generation_ = 0;
 };
 
 }  // namespace core

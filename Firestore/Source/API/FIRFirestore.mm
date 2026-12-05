@@ -431,6 +431,25 @@ NS_ASSUME_NONNULL_BEGIN
   };
 }
 
++ (void)retro_setReadEventHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *))handler {
+  firebase::firestore::remote::SetReadEventHandler(handler);
+}
+
++ (void)retro_setErrorEventHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *))handler {
+  firebase::firestore::remote::SetErrorEventHandler(handler);
+}
+
++ (void)retro_setListenerDiagnosticHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *))handler {
+  firebase::firestore::remote::SetListenerDiagnosticHandler(handler);
+}
+
++ (NSDictionary<NSString *, NSArray<NSString *> *> *)retro_activeListenerPaths {
+  return firebase::firestore::remote::ActiveListenerPaths();
+}
+
 - (void)useEmulatorWithHost:(NSString *)host port:(NSInteger)port {
   if (!host.length) {
     ThrowInvalidArgument("Host cannot be nil or empty.");

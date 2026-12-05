@@ -21,7 +21,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <string>
 #include <time.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include "Firestore/core/src/remote/retro_diagnostics.h"
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
@@ -52,8 +57,28 @@ double ContinuousNow() {
 // Even generations are disabled. Handler access is confined to the main thread;
 // worker callbacks only read this atomic and never retain an account's handler.
 std::atomic<uint64_t> diagnostic_generation{0};
+std::atomic<uint64_t> listener_diagnostic_generation{0};
 std::atomic<uint64_t> next_diagnostic_monitor_id{0};
 void (^diagnostic_handler)(NSDictionary<NSString*, id>*) = nil;
+void (^listener_diagnostic_handler)(NSDictionary<NSString*, id>*) = nil;
+
+std::mutex read_tracking_mutex;
+std::atomic<bool> read_tracking_enabled{false};
+void (^read_event_handler)(NSDictionary<NSString*, id>*) = nil;
+
+std::mutex error_tracking_mutex;
+std::atomic<bool> error_tracking_enabled{false};
+void (^error_event_handler)(NSDictionary<NSString*, id>*) = nil;
+
+struct ActiveListenerEntry {
+  bool is_document = false;
+  std::string path;
+};
+std::mutex active_listeners_mutex;
+std::unordered_map<const void*, ActiveListenerEntry> active_listeners;
+
+std::mutex one_shot_targets_mutex;
+std::unordered_set<int32_t> one_shot_targets;
 
 NSString* StatusName(absl::optional<NetworkStatus> status) {
   if (!status.has_value()) return @"unknown";
@@ -88,8 +113,50 @@ void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id
   diagnostic_generation.store(next | (handler ? 1 : 0));
 }
 
+void SetListenerDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
+  HARD_ASSERT([NSThread isMainThread], "Listener diagnostics must be configured on main.");
+  listener_diagnostic_handler = [handler copy];
+  const auto next = (listener_diagnostic_generation.load() + 2) & ~uint64_t{1};
+  listener_diagnostic_generation.store(next | (handler ? 1 : 0));
+}
+
+void SetReadEventHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
+  std::lock_guard<std::mutex> lock(read_tracking_mutex);
+  read_event_handler = [handler copy];
+  read_tracking_enabled.store(handler != nil, std::memory_order_release);
+}
+
+void SetErrorEventHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
+  std::lock_guard<std::mutex> lock(error_tracking_mutex);
+  error_event_handler = [handler copy];
+  error_tracking_enabled.store(handler != nil, std::memory_order_release);
+}
+
+NSDictionary<NSString*, NSArray<NSString*>*>* ActiveListenerPaths() {
+  NSMutableArray<NSString*>* query_paths = [NSMutableArray array];
+  NSMutableArray<NSString*>* document_paths = [NSMutableArray array];
+  std::lock_guard<std::mutex> lock(active_listeners_mutex);
+  for (const auto& entry : active_listeners) {
+    NSString* path = [NSString stringWithUTF8String:entry.second.path.c_str()];
+    if (!path) continue;
+    if (entry.second.is_document) {
+      [document_paths addObject:path];
+    } else {
+      [query_paths addObject:path];
+    }
+  }
+  return @{
+    @"query": query_paths,
+    @"document": document_paths,
+  };
+}
+
 uint64_t DiagnosticGeneration() {
   const auto generation = diagnostic_generation.load();
+  return (generation & 1) ? generation : 0;
+}
+uint64_t ListenerDiagnosticGeneration() {
+  const auto generation = listener_diagnostic_generation.load();
   return (generation & 1) ? generation : 0;
 }
 uint64_t NextDiagnosticID() {
@@ -99,7 +166,12 @@ uint64_t NextDiagnosticID() {
 double DiagnosticNow() { return [NSProcessInfo processInfo].systemUptime; }
 thread_local SnapshotDeliveryDiagnostic snapshot_delivery;
 SnapshotDeliveryDiagnostic CurrentSnapshotDeliveryDiagnostic() {
-  return snapshot_delivery.generation == DiagnosticGeneration() ? snapshot_delivery : SnapshotDeliveryDiagnostic{};
+  const uint64_t g = snapshot_delivery.generation;
+  if (!g) return SnapshotDeliveryDiagnostic{};
+  if (g == DiagnosticGeneration() || g == ListenerDiagnosticGeneration()) {
+    return snapshot_delivery;
+  }
+  return SnapshotDeliveryDiagnostic{};
 }
 SnapshotDeliveryDiagnostic SetSnapshotDeliveryDiagnostic(SnapshotDeliveryDiagnostic value) {
   const auto previous = snapshot_delivery;
@@ -120,6 +192,125 @@ void EmitDiagnostic(uint64_t generation, const char* component, const char* stag
     properties[@"main_queue_wait_ms"] = @((DiagnosticNow() - queued_at) * 1000);
     diagnostic_handler(properties);
   });
+}
+
+bool ReadTrackingEnabled() {
+  return read_tracking_enabled.load(std::memory_order_acquire);
+}
+
+void EmitReadEvent(const char* kind, const std::string& path, int32_t count,
+                   bool is_document, bool has_resume_token) {
+  if (!ReadTrackingEnabled()) return;
+  void (^handler)(NSDictionary<NSString*, id>*) = nil;
+  {
+    std::lock_guard<std::mutex> lock(read_tracking_mutex);
+    handler = read_event_handler;
+  }
+  if (!handler) return;
+  @autoreleasepool {
+    NSString* ns_path = [NSString stringWithUTF8String:path.c_str()] ?: @"";
+    NSDictionary<NSString*, id>* event = @{
+      @"kind": @(kind),
+      @"path": ns_path,
+      @"count": @(count),
+      @"is_document": @(is_document),
+      @"has_resume_token": @(has_resume_token),
+    };
+    handler(event);
+  }
+}
+
+bool ErrorTrackingEnabled() {
+  return error_tracking_enabled.load(std::memory_order_acquire);
+}
+
+void EmitFirestoreError(const char* source, const char* operation,
+                        const std::string& path, int32_t code,
+                        const std::string& message) {
+  if (!ErrorTrackingEnabled()) return;
+  NSString* ns_source = @(source);
+  NSString* ns_op = @(operation);
+  NSString* ns_path = [NSString stringWithUTF8String:path.c_str()] ?: @"";
+  NSString* ns_message = [NSString stringWithUTF8String:message.c_str()] ?: @"";
+  dispatch_async(dispatch_get_main_queue(), ^{
+    void (^handler)(NSDictionary<NSString*, id>*) = nil;
+    {
+      std::lock_guard<std::mutex> lock(error_tracking_mutex);
+      handler = error_event_handler;
+    }
+    if (!handler) return;
+    handler(@{
+      @"source": ns_source,
+      @"operation": ns_op,
+      @"path": ns_path,
+      @"code": @(code),
+      @"description": ns_message,
+    });
+  });
+}
+
+void RegisterActiveListener(const void* token, bool is_document,
+                            const std::string& path) {
+  std::lock_guard<std::mutex> lock(active_listeners_mutex);
+  active_listeners[token] = ActiveListenerEntry{is_document, path};
+}
+
+void UnregisterActiveListener(const void* token) {
+  std::lock_guard<std::mutex> lock(active_listeners_mutex);
+  active_listeners.erase(token);
+}
+
+void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
+                            const char* stage, const char* source,
+                            const std::string& path, bool from_cache,
+                            bool has_pending_writes, int32_t doc_count,
+                            double ready_at) {
+  if (!generation || generation != ListenerDiagnosticGeneration()) return;
+  NSString* ns_stage = @(stage);
+  NSString* ns_source = @(source);
+  NSString* ns_path = [NSString stringWithUTF8String:path.c_str()] ?: @"";
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (generation != ListenerDiagnosticGeneration() || !listener_diagnostic_handler) return;
+    ScopedSnapshotDeliveryDiagnostic delivery_scope(
+        ready_at > 0 ? SnapshotDeliveryDiagnostic{generation, ready_at, DiagnosticNow()}
+                     : SnapshotDeliveryDiagnostic{});
+    listener_diagnostic_handler(@{
+      @"listener_id": @(listener_id),
+      @"stage": ns_stage,
+      @"source": ns_source,
+      @"path": ns_path,
+      @"is_from_cache": @(from_cache),
+      @"has_pending_writes": @(has_pending_writes),
+      @"document_count": @(doc_count),
+    });
+  });
+}
+
+void MarkTargetOneShot(int32_t target_id, bool is_one_shot) {
+  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
+  if (is_one_shot) {
+    one_shot_targets.insert(target_id);
+  } else {
+    one_shot_targets.erase(target_id);
+  }
+}
+
+bool IsTargetOneShot(int32_t target_id) {
+  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
+  return one_shot_targets.count(target_id) > 0;
+}
+
+void ClearTargetOneShot(int32_t target_id) {
+  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
+  one_shot_targets.erase(target_id);
+}
+
+thread_local bool current_listen_is_one_shot = false;
+bool IsCurrentListenOneShot() { return current_listen_is_one_shot; }
+bool SetCurrentListenOneShot(bool value) {
+  const bool previous = current_listen_is_one_shot;
+  current_listen_is_one_shot = value;
+  return previous;
 }
 
 void ConnectivityMonitorApple::RecordDiagnostic(
