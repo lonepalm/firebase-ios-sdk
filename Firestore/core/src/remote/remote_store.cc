@@ -227,14 +227,15 @@ void RemoteStore::StopListening(TargetId target_id) {
   acknowledged_watch_targets_.erase(target_id);
 
   // The watch stream might not be started if we're in a disconnected state.
-  // When an unwatch is sent on an open stream, keep the target in the pacing
-  // budget until the server acknowledges removal (or the stream tears down)
-  // so churn cannot flood adds/removes while server responses are delayed.
+  // Pace removals for established targets through the background lane so a
+  // burst of detaches cannot exhaust the pacing budget and starve foreground
+  // listens; targets already in-flight reuse their existing slot immediately.
   if (watch_stream_->IsOpen()) {
     if (was_sent) {
-      SendUnwatchRequest(target_id);
+      EnqueueUnwatchTarget(target_id);
     }
   } else {
+    queued_unwatch_targets_.erase(target_id);
     in_flight_watch_targets_.erase(target_id);
     in_flight_high_priority_targets_.erase(target_id);
     in_flight_reconnect_targets_.erase(target_id);
@@ -301,6 +302,22 @@ void RemoteStore::SendUnwatchRequest(TargetId target_id) {
   watch_stream_->UnwatchTargetId(target_id);
 }
 
+void RemoteStore::EnqueueUnwatchTarget(TargetId target_id) {
+  if (!watch_stream_->IsOpen()) {
+    return;
+  }
+  if (in_flight_watch_targets_.count(target_id) > 0) {
+    // Target already holds an in-flight pacing slot; send immediately so
+    // detaching in-flight adds can always free their slot without deadlocking.
+    SendUnwatchRequest(target_id);
+    return;
+  }
+  if (queued_unwatch_targets_.insert(target_id).second) {
+    unwatch_watch_targets_.push_back(target_id);
+  }
+  DrainWatchTargetQueue();
+}
+
 void RemoteStore::EnqueueWatchTarget(
     TargetId target_id,
     bool high_priority,
@@ -308,10 +325,11 @@ void RemoteStore::EnqueueWatchTarget(
   if (purpose_override.has_value()) {
     watch_purpose_overrides_[target_id] = *purpose_override;
   }
-  // Hold a replacement add until any outstanding unwatch for this target ID is
-  // acknowledged so rapid detach/reattach cycles on the same persisted ID
-  // cannot bypass the pacing budget.
-  if (pending_unwatch_counts_.count(target_id) > 0) {
+  // Hold a replacement add until any queued or in-flight unwatch for this
+  // target ID is acknowledged so rapid detach/reattach cycles on the same
+  // persisted ID cannot bypass the pacing budget.
+  if (pending_unwatch_counts_.count(target_id) > 0 ||
+      queued_unwatch_targets_.count(target_id) > 0) {
     deferred_reattach_targets_.insert(target_id);
     return;
   }
@@ -341,6 +359,16 @@ void RemoteStore::DrainWatchTargetQueue() {
       queue.pop_front();
       queued_watch_targets_.erase(front);
       watch_purpose_overrides_.erase(front);
+    }
+  };
+
+  auto prune_stale_unwatches = [&]() {
+    while (!unwatch_watch_targets_.empty()) {
+      TargetId front = unwatch_watch_targets_.front();
+      if (queued_unwatch_targets_.count(front) > 0) {
+        return;
+      }
+      unwatch_watch_targets_.pop_front();
     }
   };
 
@@ -375,34 +403,66 @@ void RemoteStore::DrainWatchTargetQueue() {
     }
   };
 
+  auto dispatch_unwatch = [&]() {
+    TargetId target_id = unwatch_watch_targets_.front();
+    unwatch_watch_targets_.pop_front();
+    queued_unwatch_targets_.erase(target_id);
+    in_flight_high_priority_targets_.erase(target_id);
+    in_flight_reconnect_targets_.insert(target_id);
+    SendUnwatchRequest(target_id);
+  };
+
+  bool dispatched_unwatch = false;
   while (in_flight_watch_targets_.size() < kMaxTotalInFlightWatchTargets) {
     prune_stale(high_priority_watch_targets_);
     prune_stale(reconnect_watch_targets_);
+    prune_stale_unwatches();
 
     const bool has_high = !high_priority_watch_targets_.empty();
     const bool has_reconnect = !reconnect_watch_targets_.empty();
-    if (!has_high && !has_reconnect) {
+    const bool has_unwatch = !unwatch_watch_targets_.empty();
+    const bool has_background = has_reconnect || has_unwatch;
+    if (!has_high && !has_background) {
       break;
     }
 
-    const size_t high_limit = has_reconnect
+    const size_t high_limit = has_background
                                   ? kMaxHighPriorityInFlightWhenReconnecting
                                   : kMaxTotalInFlightWatchTargets;
     const bool can_dispatch_high =
         has_high && in_flight_high_priority_targets_.size() < high_limit;
-    const bool can_dispatch_reconnect =
-        has_reconnect &&
+    const bool can_dispatch_background =
+        has_background &&
         in_flight_reconnect_targets_.size() < kMaxReconnectInFlightWatchTargets;
 
-    if (!can_dispatch_high && !can_dispatch_reconnect) {
+    if (!can_dispatch_high && !can_dispatch_background) {
       break;
     }
 
     if (can_dispatch_high) {
       dispatch_one(high_priority_watch_targets_, /*high_priority=*/true);
+    } else if (has_reconnect && has_unwatch) {
+      const bool run_unwatch = prefer_unwatch_next_;
+      prefer_unwatch_next_ = !prefer_unwatch_next_;
+      if (run_unwatch) {
+        dispatch_unwatch();
+        dispatched_unwatch = true;
+      } else {
+        dispatch_one(reconnect_watch_targets_, /*high_priority=*/false);
+      }
+    } else if (has_unwatch) {
+      dispatch_unwatch();
+      dispatched_unwatch = true;
     } else {
       dispatch_one(reconnect_watch_targets_, /*high_priority=*/false);
     }
+  }
+
+  // Unwatch writes cancel the idle check; re-arm idle shutdown once all queued
+  // unwatches have been written if no active listeners remain.
+  if (dispatched_unwatch && listen_targets_.empty() &&
+      queued_unwatch_targets_.empty() && watch_stream_->IsOpen()) {
+    watch_stream_->MarkIdle();
   }
 }
 
@@ -424,7 +484,9 @@ void RemoteStore::CleanUpWatchStreamState() {
   watch_change_aggregator_.reset();
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
+  unwatch_watch_targets_.clear();
   queued_watch_targets_.clear();
+  queued_unwatch_targets_.clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
   in_flight_high_priority_targets_.clear();
@@ -433,6 +495,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   pending_unwatch_counts_.clear();
   deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
+  prefer_unwatch_next_ = false;
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
@@ -441,7 +504,9 @@ void RemoteStore::CleanUpWatchStreamState() {
 void RemoteStore::OnWatchStreamOpen() {
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
+  unwatch_watch_targets_.clear();
   queued_watch_targets_.clear();
+  queued_unwatch_targets_.clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
   in_flight_high_priority_targets_.clear();
@@ -450,6 +515,7 @@ void RemoteStore::OnWatchStreamOpen() {
   pending_unwatch_counts_.clear();
   deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
+  prefer_unwatch_next_ = false;
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
@@ -746,7 +812,7 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
       watch_targets_awaiting_current_.erase(target_id);
     }
     if (was_sent) {
-      SendUnwatchRequest(target_id);
+      EnqueueUnwatchTarget(target_id);
     } else {
       in_flight_watch_targets_.erase(target_id);
       in_flight_high_priority_targets_.erase(target_id);
@@ -771,6 +837,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
     // OnWatchStreamChange returns early on errored Removed responses.
     watch_listen_order_.erase(target_id);
     queued_watch_targets_.erase(target_id);
+    queued_unwatch_targets_.erase(target_id);
     deferred_reattach_targets_.erase(target_id);
     watch_purpose_overrides_.erase(target_id);
     if (!watch_target_is_cold_.empty()) {

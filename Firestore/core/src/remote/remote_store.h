@@ -229,6 +229,7 @@ class RemoteStore : public TargetMetadataProvider,
 
   void SendWatchRequest(const local::TargetData& target_data);
   void SendUnwatchRequest(model::TargetId target_id);
+  void EnqueueUnwatchTarget(model::TargetId target_id);
   void EnqueueWatchTarget(
       model::TargetId target_id,
       bool high_priority,
@@ -313,7 +314,9 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_map<model::TargetId, uint64_t> watch_listen_order_;
   std::deque<model::TargetId> high_priority_watch_targets_;
   std::deque<model::TargetId> reconnect_watch_targets_;
+  std::deque<model::TargetId> unwatch_watch_targets_;
   std::unordered_set<model::TargetId> queued_watch_targets_;
+  std::unordered_set<model::TargetId> queued_unwatch_targets_;
   std::unordered_set<model::TargetId> sent_watch_targets_;
   std::unordered_set<model::TargetId> in_flight_watch_targets_;
   std::unordered_set<model::TargetId> in_flight_high_priority_targets_;
@@ -321,6 +324,7 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_set<model::TargetId> acknowledged_watch_targets_;
   std::unordered_map<model::TargetId, int> pending_unwatch_counts_;
   std::unordered_set<model::TargetId> deferred_reattach_targets_;
+  bool prefer_unwatch_next_ = false;
   std::unordered_map<model::TargetId, local::QueryPurpose>
       watch_purpose_overrides_;
   std::unordered_map<model::TargetId, bool> watch_target_is_cold_;
