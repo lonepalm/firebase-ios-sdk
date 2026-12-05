@@ -17,6 +17,7 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_CONNECTIVITY_MONITOR_APPLE_H_
 #define FIRESTORE_CORE_SRC_REMOTE_CONNECTIVITY_MONITOR_APPLE_H_
 
+#include <cstdint>
 #include <memory>
 
 #include "Firestore/core/src/remote/connectivity_monitor.h"
@@ -24,12 +25,16 @@
 
 #if defined(__APPLE__)
 
+#import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #include <dispatch/dispatch.h>
 
 namespace firebase {
 namespace firestore {
 namespace remote {
+
+// Retro-only, opt-in diagnostics. The handler is installed and invoked on the main queue.
+void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id>*));
 
 // IMPORTANT: ConnectivityMonitorApple must be both constructed AND
 // destructed on the AsyncQueue passed to the constructor (enforced by
@@ -90,6 +95,17 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
   // Doing so would extend State's lifetime past `state_.reset()` in the
   // destructor, causing queued inner lambdas to dereference a dangling `this`.
   struct State {};
+
+  // All diagnostic state below is confined to the Firestore worker queue.
+  void RecordDiagnostic(uint64_t generation, double observed_at, double processed_at,
+                        bool foreground, absl::optional<NetworkStatus> previous_status,
+                        bool callbacks_invoked);
+  uint64_t diagnostic_generation_ = 0;
+  uint64_t diagnostic_monitor_id_ = 0;
+  uint64_t diagnostic_foreground_id_ = 0;
+  double diagnostic_foreground_at_ = 0;
+  double diagnostic_last_path_at_ = 0;
+  bool diagnostic_awaiting_path_ = false;
 
   nw_path_monitor_t monitor_ = nullptr;
   dispatch_queue_t monitor_queue_ = nullptr;

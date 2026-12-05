@@ -300,6 +300,14 @@ NS_SWIFT_NAME(Firestore)
 /** Enables or disables logging from the Firestore client. */
 + (void)enableLogging:(BOOL)logging;
 
+/**
+ * Retro-only connectivity diagnostics. Set on the main thread; delivery is on the main queue.
+ * Nil disables collection. Replacing the handler discards queued events from the previous handler.
+ */
++ (void)retro_setConnectivityDiagnosticHandler:
+    (nullable void (^)(NSDictionary<NSString *, id> *properties))handler
+    NS_SWIFT_NAME(retro_setConnectivityDiagnosticHandler(_:));
+
 #pragma mark - Network
 
 /**

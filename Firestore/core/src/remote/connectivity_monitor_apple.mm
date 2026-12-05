@@ -18,6 +18,8 @@
 
 #if defined(__APPLE__)
 
+#include <atomic>
+
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
 #import <UIKit/UIKit.h>
 #endif
@@ -35,6 +37,22 @@ namespace {
 using NetworkStatus = ConnectivityMonitor::NetworkStatus;
 using util::AsyncQueue;
 
+// Even generations are disabled. Handler access is confined to the main thread;
+// worker callbacks only read this atomic and never retain an account's handler.
+std::atomic<uint64_t> diagnostic_generation{0};
+std::atomic<uint64_t> next_diagnostic_monitor_id{0};
+void (^diagnostic_handler)(NSDictionary<NSString*, id>*) = nil;
+
+NSString* StatusName(absl::optional<NetworkStatus> status) {
+  if (!status.has_value()) return @"unknown";
+  switch (status.value()) {
+    case NetworkStatus::Unavailable: return @"unavailable";
+    case NetworkStatus::Available: return @"available";
+    case NetworkStatus::AvailableViaCellular: return @"cellular";
+  }
+  return @"unknown";
+}
+
 NetworkStatus ToNetworkStatus(nw_path_t path) {
   nw_path_status_t status = nw_path_get_status(path);
   if (status != nw_path_status_satisfied) {
@@ -50,6 +68,70 @@ NetworkStatus ToNetworkStatus(nw_path_t path) {
 }
 
 }  // namespace
+
+void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
+  HARD_ASSERT([NSThread isMainThread], "Connectivity diagnostics must be configured on main.");
+  diagnostic_handler = [handler copy];
+  const auto next = (diagnostic_generation.load() + 2) & ~uint64_t{1};
+  diagnostic_generation.store(next | (handler ? 1 : 0));
+}
+
+void ConnectivityMonitorApple::RecordDiagnostic(
+    uint64_t generation, double observed_at, double processed_at, bool foreground,
+    absl::optional<NetworkStatus> previous_status, bool callbacks_invoked) {
+  if (!(generation & 1) || generation != diagnostic_generation.load()) return;
+
+  if (diagnostic_generation_ != generation) {
+    diagnostic_generation_ = generation;
+    diagnostic_monitor_id_ = ++next_diagnostic_monitor_id;
+    diagnostic_foreground_id_ = 0;
+    diagnostic_foreground_at_ = 0;
+    diagnostic_last_path_at_ = 0;
+    diagnostic_awaiting_path_ = false;
+  }
+  if (foreground) {
+    ++diagnostic_foreground_id_;
+    diagnostic_foreground_at_ = observed_at;
+    diagnostic_awaiting_path_ = true;
+  }
+
+  NSMutableDictionary<NSString*, id>* properties = [@{
+    @"stage": foreground ? @"foreground" : @"path_update",
+    @"monitor_id": @(diagnostic_monitor_id_),
+    @"foreground_id": @(diagnostic_foreground_id_),
+    @"event_uptime_ms": @(observed_at * 1000),
+    @"worker_queue_wait_ms": @((processed_at - observed_at) * 1000),
+    @"stored_status": StatusName(previous_status),
+    @"status": StatusName(current_status()),
+    @"connectivity_callbacks_invoked": @(callbacks_invoked),
+  } mutableCopy];
+
+  if (foreground) {
+    properties[@"action"] = callbacks_invoked ? @"notify" :
+        (previous_status.has_value() ? @"skip_unavailable" : @"skip_unknown");
+    if (diagnostic_last_path_at_ > 0) {
+      properties[@"last_path_update_age_ms"] = @((processed_at - diagnostic_last_path_at_) * 1000);
+    }
+  } else {
+    properties[@"action"] = !previous_status.has_value() ? @"initialize" :
+        (callbacks_invoked ? @"notify" : @"unchanged");
+    // A path callback received before foregrounding can be processed after it.
+    if (diagnostic_foreground_at_ > 0 && observed_at >= diagnostic_foreground_at_) {
+      properties[@"since_foreground_ms"] = @((observed_at - diagnostic_foreground_at_) * 1000);
+      properties[@"first_path_after_foreground"] = @(diagnostic_awaiting_path_);
+      diagnostic_awaiting_path_ = false;
+    }
+    diagnostic_last_path_at_ = observed_at;
+  }
+
+  const double queued_at = [NSProcessInfo processInfo].systemUptime;
+  properties[@"worker_processing_ms"] = @((queued_at - processed_at) * 1000);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (generation != diagnostic_generation.load() || !diagnostic_handler) return;
+    properties[@"main_queue_wait_ms"] = @(([NSProcessInfo processInfo].systemUptime - queued_at) * 1000);
+    diagnostic_handler(properties);
+  });
+}
 
 ConnectivityMonitorApple::ConnectivityMonitorApple(
     const std::shared_ptr<AsyncQueue>& worker_queue)
@@ -85,15 +167,24 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
     auto q = weak_queue.lock();
     if (!q) return;
     auto status = ToNetworkStatus(path);
-    q->Enqueue([raw_this = this, weak_state, status]() {
+    const auto generation = diagnostic_generation.load();
+    const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
+    q->Enqueue([raw_this = this, weak_state, status, generation, observed_at]() {
       // Reliable because this lambda and the destructor run on the same serial
       // AsyncQueue.
       if (weak_state.expired()) return;
 
-      if (!raw_this->current_status().has_value()) {
+      const bool record = (generation & 1) && generation == diagnostic_generation.load();
+      const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
+      const auto previous_status = raw_this->current_status();
+      if (!previous_status.has_value()) {
         raw_this->SetInitialStatus(status);
       } else {
         raw_this->MaybeInvokeCallbacks(status);
+      }
+      if (record) {
+        raw_this->RecordDiagnostic(generation, observed_at, processed_at, false, previous_status,
+                                  previous_status.has_value() && previous_status.value() != status);
       }
     });
   });
@@ -114,16 +205,22 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
                 auto q = weak_queue.lock();
                 if (!q) return;
 
-                q->Enqueue([raw_this = this, weak_state] {
+                const auto generation = diagnostic_generation.load();
+                const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
+                q->Enqueue([raw_this = this, weak_state, generation, observed_at] {
                   // Reliable because this lambda and the destructor run on the
                   // same serial AsyncQueue (see update handler above).
                   if (weak_state.expired()) return;
 
-                  if (raw_this->current_status().has_value() &&
-                      raw_this->current_status().value() !=
-                          NetworkStatus::Unavailable) {
-                    raw_this->InvokeCallbacks(
-                        raw_this->current_status().value());
+                  const bool record = (generation & 1) && generation == diagnostic_generation.load();
+                  const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
+                  const auto status = raw_this->current_status();
+                  const bool notify = status.has_value() && status.value() != NetworkStatus::Unavailable;
+                  if (notify) {
+                    raw_this->InvokeCallbacks(status.value());
+                  }
+                  if (record) {
+                    raw_this->RecordDiagnostic(generation, observed_at, processed_at, true, status, notify);
                   }
                 });
               }];
