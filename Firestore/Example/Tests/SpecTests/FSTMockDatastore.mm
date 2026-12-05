@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <unordered_set>
 #include <utility>
 
 #include "Firestore/core/src/core/database_info.h"
@@ -89,6 +90,7 @@ class MockWatchStream : public WatchStream {
   void Start() override {
     HARD_ASSERT(!open_, "Trying to start already started watch stream");
     open_ = true;
+    pending_unwatches_.clear();
     callback_->OnWatchStreamOpen();
   }
 
@@ -124,6 +126,7 @@ class MockWatchStream : public WatchStream {
   void UnwatchTargetId(model::TargetId target_id) override {
     LOG_DEBUG("UnwatchTargetId: %s", target_id);
     active_targets_.erase(target_id);
+    pending_unwatches_.insert(target_id);
   }
 
   void FailStream(const Status& error) {
@@ -134,17 +137,14 @@ class MockWatchStream : public WatchStream {
   void WriteWatchChange(const WatchChange& change, SnapshotVersion snap) {
     if (change.type() == WatchChange::Type::TargetChange) {
       const auto& targetChange = static_cast<const WatchTargetChange&>(change);
-      if (!targetChange.cause().ok()) {
+      if (targetChange.state() == WatchTargetChangeState::Removed) {
         for (TargetId target_id : targetChange.target_ids()) {
-          auto found = active_targets_.find(target_id);
-          if (found == active_targets_.end()) {
-            // Technically removing an unknown target is valid (e.g. it could race with a
-            // server-side removal), but we want to pay extra careful attention in tests
-            // that we only remove targets we listened to.
-            HARD_FAIL("Removing a non-active target");
+          const bool unwatched = pending_unwatches_.erase(target_id) > 0;
+          if (!targetChange.cause().ok()) {
+            // A rejection can race an unwatch already written by the client.
+            HARD_ASSERT(active_targets_.erase(target_id) || unwatched,
+                        "Removing a non-active target");
           }
-
-          active_targets_.erase(found);
         }
       }
 
@@ -161,6 +161,7 @@ class MockWatchStream : public WatchStream {
  private:
   bool open_ = false;
   std::unordered_map<TargetId, TargetData> active_targets_;
+  std::unordered_set<TargetId> pending_unwatches_;
   MockDatastore* datastore_ = nullptr;
   WatchStreamCallback* callback_ = nullptr;
 };

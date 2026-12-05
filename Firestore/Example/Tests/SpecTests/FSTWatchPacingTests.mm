@@ -1,0 +1,161 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#import <XCTest/XCTest.h>
+
+#import "Firestore/Example/Tests/SpecTests/FSTSyncEngineTestDriver.h"
+
+#include "Firestore/core/src/local/memory_persistence.h"
+#include "Firestore/core/src/local/reference_delegate.h"
+#include "Firestore/core/src/remote/connectivity_monitor_apple.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
+#include "Firestore/core/src/remote/watch_change.h"
+#include "Firestore/core/test/unit/local/persistence_testing.h"
+
+using firebase::Timestamp;
+using firebase::firestore::Error;
+using firebase::firestore::nanopb::ByteString;
+using firebase::firestore::util::Status;
+using remote::WatchTargetChangeState;
+
+@interface FSTWatchPacingTests : XCTestCase
+@end
+
+@implementation FSTWatchPacingTests {
+  FSTSyncEngineTestDriver *_driver;
+  size_t _reconnectLimit;
+  size_t _foregroundLimit;
+}
+
+- (void)setUp {
+  [super setUp];
+  _reconnectLimit = remote::MaxReconnectInFlightWatchTargets();
+  _foregroundLimit = remote::MaxForegroundInFlightWatchTargets();
+  remote::SetWatchTargetPacingLimits(1, 1);
+  _driver = [[FSTSyncEngineTestDriver alloc]
+                initWithPersistence:local::MemoryPersistenceWithLruGcForTesting()
+                            eagerGC:NO
+                  convertToPipeline:NO
+                        initialUser:credentials::User::Unauthenticated()
+                  outstandingWrites:{}
+      maxConcurrentLimboResolutions:1];
+  [_driver start];
+}
+
+- (void)tearDown {
+  remote::SetReadEventHandler(nil);
+  [_driver shutdown];
+  remote::SetWatchTargetPacingLimits(_reconnectLimit, _foregroundLimit);
+  [super tearDown];
+}
+
+- (model::TargetId)listen:(const core::Query &)query {
+  return [_driver addUserListenerWithQuery:query options:core::ListenOptions::DefaultOptions()];
+}
+
+- (void)send:(WatchTargetChangeState)state targets:(std::vector<model::TargetId>)ids {
+  [_driver receiveWatchChange:remote::WatchTargetChange(state, std::move(ids))
+              snapshotVersion:model::SnapshotVersion::None()];
+}
+
+- (void)testReattachBehindQueuedRemovalKeepsItsResumeToken {
+  core::Query blocker(model::ResourcePath::FromString("blocker"));
+  core::Query messages(model::ResourcePath::FromString("messages"));
+  auto first = [self listen:blocker];
+  auto second = [self listen:messages];
+  [self send:WatchTargetChangeState::Added targets:{first, second}];
+  [self send:WatchTargetChangeState::Current targets:{first, second}];
+  ByteString original("before-detach");
+  [_driver
+      receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {}, original)
+         snapshotVersion:model::SnapshotVersion(Timestamp(1, 0))];
+
+  [_driver removeUserListenerWithQuery:blocker];
+  [_driver removeUserListenerWithQuery:messages];
+  auto key = model::DocumentKey::FromPathString("messages/new");
+  auto version = model::SnapshotVersion(Timestamp(2, 0));
+  auto doc = model::MutableDocument::FoundDocument(key, version, model::ObjectValue{});
+  [_driver receiveWatchChange:remote::DocumentWatchChange({second}, {}, key, doc)
+              snapshotVersion:model::SnapshotVersion::None()];
+  XCTAssertEqual([self listen:messages], second);
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("after-missed-edit"))
+              snapshotVersion:version];
+  [self send:WatchTargetChangeState::Removed targets:{first}];
+  [self send:WatchTargetChangeState::Removed targets:{second}];
+  const auto &targets = [_driver activeTargets];
+  XCTAssertTrue(targets.count(second));
+  if (targets.count(second)) XCTAssertTrue(targets.at(second).resume_token() == original);
+}
+
+- (void)testOldRejectionCannotTerminateReplacement {
+  core::Query messages(model::ResourcePath::FromString("messages"));
+  auto target = [self listen:messages];
+  [_driver removeUserListenerWithQuery:messages];
+  XCTAssertEqual([self listen:messages], target);
+  remote::WatchTargetChange rejected(WatchTargetChangeState::Removed, {target},
+                                     Status(Error::kErrorPermissionDenied, "denied"));
+  [_driver receiveWatchChange:rejected snapshotVersion:model::SnapshotVersion::None()];
+  XCTAssertTrue([_driver activeTargets].count(target));
+  if (![_driver activeTargets].count(target)) return;
+  for (FSTQueryEvent *event in [_driver capturedEventsSinceLastCall]) {
+    XCTAssertNil(event.error);
+  }
+
+  // An actual rejection of the replacement still reaches its listener.
+  [_driver receiveWatchChange:rejected snapshotVersion:model::SnapshotVersion::None()];
+  XCTAssertEqual([_driver capturedEventsSinceLastCall].lastObject.error.code,
+                 static_cast<NSInteger>(Error::kErrorPermissionDenied));
+}
+
+- (void)testRejectionBeforeQueuedRemovalIsSentReusesTheOpenStream {
+  core::Query blocker(model::ResourcePath::FromString("blocker"));
+  core::Query messages(model::ResourcePath::FromString("messages"));
+  auto first = [self listen:blocker];
+  auto second = [self listen:messages];
+  [self send:WatchTargetChangeState::Added targets:{first, second}];
+  [self send:WatchTargetChangeState::Current targets:{first, second}];
+  [_driver removeUserListenerWithQuery:blocker];
+  [_driver removeUserListenerWithQuery:messages];
+  XCTAssertEqual([self listen:messages], second);
+  [_driver
+      receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Removed, {second},
+                                                   Status(Error::kErrorPermissionDenied, "denied"))
+         snapshotVersion:model::SnapshotVersion::None()];
+  XCTAssertEqual(_driver.watchStreamRequestCount, 3);
+  [self send:WatchTargetChangeState::Removed targets:{first}];
+  XCTAssertTrue([_driver activeTargets].count(second));
+  for (FSTQueryEvent *event in [_driver capturedEventsSinceLastCall]) {
+    XCTAssertNil(event.error);
+  }
+}
+
+- (void)testBroadcastResetCountsOnlyAcknowledgedEmptyTargets {
+  NSMutableArray<NSString *> *emptyPaths = [NSMutableArray array];
+  remote::SetReadEventHandler(^(NSDictionary<NSString *, id> *event) {
+    if ([event[@"kind"] isEqual:@"listen_empty"]) [emptyPaths addObject:event[@"path"]];
+  });
+  auto active = [self listen:core::Query(model::ResourcePath::FromString("active"))];
+  [self send:WatchTargetChangeState::Added targets:{active}];
+  [self send:WatchTargetChangeState::Current targets:{active}];
+  [emptyPaths removeAllObjects];
+  auto pending = [self listen:core::Query(model::ResourcePath::FromString("pending"))];
+  [self send:WatchTargetChangeState::Reset targets:{}];
+  [self send:WatchTargetChangeState::Current targets:{}];
+  XCTAssertEqualObjects(emptyPaths, (@[ @"active" ]));
+  [self send:WatchTargetChangeState::Added targets:{pending}];
+  [self send:WatchTargetChangeState::Current targets:{pending}];
+  XCTAssertEqualObjects(emptyPaths, (@[ @"active", @"pending" ]));
+}
+@end
