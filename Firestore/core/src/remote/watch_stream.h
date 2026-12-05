@@ -92,6 +92,8 @@ class WatchStream : public Stream {
               GrpcConnection* grpc_connection,
               WatchStreamCallback* callback);
 
+  ~WatchStream() override;
+
   /**
    * Registers interest in the results of the given query. If the query includes
    * a resume token, it will be included in the request. Results that affect the
@@ -122,6 +124,13 @@ class WatchStream : public Stream {
   std::string GetDebugName() const override {
     return "WatchStream";
   }
+
+  struct Diagnostics;
+  Diagnostics* GetDiagnostics();
+  void RecordStreamDiagnostic(const char* stage, int error_code = 0) override;
+  void ScheduleDiagnostic();
+  std::unique_ptr<Diagnostics> diagnostics_;
+  util::DelayedOperation diagnostic_timer_;
 
   WatchStreamSerializer watch_serializer_;
   WatchStreamCallback* callback_;

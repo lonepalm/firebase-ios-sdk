@@ -19,6 +19,7 @@
 #if defined(__APPLE__)
 
 #include <atomic>
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
 #import <UIKit/UIKit.h>
@@ -74,6 +75,40 @@ void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id
   diagnostic_handler = [handler copy];
   const auto next = (diagnostic_generation.load() + 2) & ~uint64_t{1};
   diagnostic_generation.store(next | (handler ? 1 : 0));
+}
+
+uint64_t DiagnosticGeneration() {
+  const auto generation = diagnostic_generation.load();
+  return (generation & 1) ? generation : 0;
+}
+uint64_t NextDiagnosticID() {
+  static std::atomic<uint64_t> next{0};
+  return ++next;
+}
+double DiagnosticNow() { return [NSProcessInfo processInfo].systemUptime; }
+thread_local SnapshotDeliveryDiagnostic snapshot_delivery;
+SnapshotDeliveryDiagnostic CurrentSnapshotDeliveryDiagnostic() {
+  return snapshot_delivery.generation == DiagnosticGeneration() ? snapshot_delivery : SnapshotDeliveryDiagnostic{};
+}
+SnapshotDeliveryDiagnostic SetSnapshotDeliveryDiagnostic(SnapshotDeliveryDiagnostic value) {
+  const auto previous = snapshot_delivery;
+  snapshot_delivery = value;
+  return previous;
+}
+void EmitDiagnostic(uint64_t generation, const char* component, const char* stage,
+                    std::initializer_list<std::pair<const char*, double>> fields) {
+  if (!generation || generation != DiagnosticGeneration()) return;
+  NSMutableDictionary* properties = [@{
+    @"component": @(component), @"stage": @(stage), @"schema_version": @2
+  } mutableCopy];
+  for (const auto& field : fields) properties[@(field.first)] = @(field.second);
+  const double queued_at = DiagnosticNow();
+  properties[@"event_uptime_ms"] = @(queued_at * 1000);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (generation != DiagnosticGeneration() || !diagnostic_handler) return;
+    properties[@"main_queue_wait_ms"] = @((DiagnosticNow() - queued_at) * 1000);
+    diagnostic_handler(properties);
+  });
 }
 
 void ConnectivityMonitorApple::RecordDiagnostic(

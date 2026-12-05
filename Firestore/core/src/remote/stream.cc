@@ -106,6 +106,7 @@ void Stream::Start() {
   HARD_ASSERT(state_ == State::Initial, "Already started");
   state_ = State::Starting;
 
+  RecordStreamDiagnostic("start");
   RequestCredentials();
 }
 
@@ -172,6 +173,7 @@ void Stream::ResumeStartWithCredentials(const StatusOr<AuthToken>& auth_token,
   HARD_ASSERT(state_ == State::Starting,
               "State should still be 'Starting' (was %s)", state_);
 
+  RecordStreamDiagnostic("credentials_ready", static_cast<int>(auth_token.status().code()));
   if (!auth_token.ok()) {
     OnStreamFinish(auth_token.status());
     return;
@@ -186,6 +188,7 @@ void Stream::OnStreamStart() {
   EnsureOnQueue();
 
   state_ = State::Open;
+  RecordStreamDiagnostic("open");
   NotifyStreamOpen();
 
   health_check_ = worker_queue_->EnqueueAfterDelay(
@@ -209,6 +212,7 @@ void Stream::BackoffAndTryRestarting() {
               "Should only perform backoff in an error case");
 
   state_ = State::Backoff;
+  RecordStreamDiagnostic("backoff");
   backoff_.BackoffAndRun([this] {
     HARD_ASSERT(state_ == State::Backoff,
                 "Backoff elapsed but state is now: %s", state_);
@@ -225,6 +229,7 @@ void Stream::InhibitBackoff() {
   HARD_ASSERT(!IsStarted(),
               "Can only cancel backoff in a stopped state (was %s)", state_);
 
+  RecordStreamDiagnostic("backoff_cancelled");
   // Clear the error condition.
   state_ = State::Initial;
   backoff_.Reset();
@@ -293,6 +298,8 @@ void Stream::Close(const Status& status) {
     return;
   }
   HARD_ASSERT(IsStarted(), "Trying to close a non-started stream");
+
+  RecordStreamDiagnostic("close", static_cast<int>(status.code()));
 
   // Step 2 (both): cancel any outstanding timers (they're guaranteed not to
   // execute).

@@ -73,7 +73,10 @@ enum class TimerId {
   /**
    * A timer used to periodically attempt Index Backfill
    */
-  IndexBackfillDelay
+  IndexBackfillDelay,
+
+  // Retro-only; never scheduled unless diagnostics are explicitly enabled.
+  ListenStreamDiagnostic
 };
 
 // A serial queue that executes given operations asynchronously, one at a time.

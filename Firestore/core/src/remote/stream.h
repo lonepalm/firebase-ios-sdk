@@ -210,8 +210,12 @@ class Stream : public GrpcStreamObserver,
   std::string GetDebugDescription() const;
 
   ExponentialBackoff backoff_;
+  // Only WatchStream collects these events; write-stream behavior is unchanged.
+  virtual void RecordStreamDiagnostic(const char*, int = 0) {}
+
 
  private:
+  friend class WatchStream;  // Uses the existing worker queue for opt-in diagnostic timers.
   struct CallCredentials {
     mutable std::mutex mutex;
     std::string app_check;

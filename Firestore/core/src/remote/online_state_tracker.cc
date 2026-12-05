@@ -15,6 +15,7 @@
  */
 
 #include "Firestore/core/src/remote/online_state_tracker.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 
 #include <chrono>
 
@@ -119,6 +120,11 @@ void OnlineStateTracker::UpdateState(OnlineState new_state) {
 void OnlineStateTracker::SetAndBroadcast(OnlineState new_state) {
   if (new_state != state_) {
     state_ = new_state;
+    if (const auto generation = DiagnosticGeneration()) {
+      const char* stage = new_state == OnlineState::Online ? "online" :
+                          new_state == OnlineState::Offline ? "offline" : "unknown";
+      EmitDiagnostic(generation, "online_state", stage, {});
+    }
     online_state_handler_(new_state);
   }
 }

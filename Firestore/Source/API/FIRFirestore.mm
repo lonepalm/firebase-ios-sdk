@@ -52,6 +52,7 @@
 #include "Firestore/core/src/credentials/credentials_provider.h"
 #include "Firestore/core/src/model/database_id.h"
 #include "Firestore/core/src/remote/connectivity_monitor_apple.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/remote/firebase_metadata_provider.h"
 #include "Firestore/core/src/util/async_queue.h"
 #include "Firestore/core/src/util/byte_stream_apple.h"
@@ -419,6 +420,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)retro_setConnectivityDiagnosticHandler:
     (nullable void (^)(NSDictionary<NSString *, id> *))handler {
   firebase::firestore::remote::SetConnectivityDiagnosticHandler(handler);
+}
+
++ (nullable NSDictionary<NSString *, NSNumber *> *)retro_currentSnapshotDeliveryDiagnostic {
+  const auto context = firebase::firestore::remote::CurrentSnapshotDeliveryDiagnostic();
+  if (!context.generation) return nil;
+  return @{
+    @"sdk_snapshot_ready_uptime_ms": @(context.ready_at * 1000),
+    @"sdk_callback_queue_wait_ms": @((context.delivered_at - context.ready_at) * 1000),
+  };
 }
 
 - (void)useEmulatorWithHost:(NSString *)host port:(NSInteger)port {

@@ -17,6 +17,11 @@
 #include "Firestore/core/src/remote/watch_stream.h"
 
 #include <utility>
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include "Firestore/core/src/local/target_data.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 
 #include "Firestore/core/src/model/mutation.h"
 #include "Firestore/core/src/nanopb/message.h"
@@ -38,6 +43,121 @@ using remote::ByteBufferReader;
 using util::AsyncQueue;
 using util::Status;
 using util::TimerId;
+
+struct WatchStream::Diagnostics {
+  struct Target {
+    double sent_at;
+    bool acknowledged = false;
+    bool current = false;
+  };
+  uint64_t generation;
+  uint64_t stream_id = NextDiagnosticID();
+  int attempt = 0;
+  const char* phase = "existing_stream";
+  double started_at = 0;
+  double backoff_at = 0;
+  double last_response_at = 0;
+  double timer_due_at = 0;
+  double window_at = 0;
+  int window_events = 0;
+  int suppressed_events = 0;
+  int responses = 0;
+  int pending_count = 0;
+  int last_error = 0;
+  bool target_tracking_complete = false;
+  std::map<TargetId, Target> targets;
+};
+
+WatchStream::~WatchStream() { diagnostic_timer_.Cancel(); }
+
+WatchStream::Diagnostics* WatchStream::GetDiagnostics() {
+  const auto generation = DiagnosticGeneration();
+  if (!generation) return nullptr;  // No clocks, allocation, target tracking or timers.
+  if (!diagnostics_ || diagnostics_->generation != generation) {
+    diagnostic_timer_.Cancel();
+    diagnostics_.reset(new Diagnostics{});
+    diagnostics_->generation = generation;
+  }
+  return diagnostics_.get();
+}
+
+void WatchStream::ScheduleDiagnostic() {
+  if (diagnostic_timer_) return;
+  auto* d = GetDiagnostics();
+  if (!d) return;
+  const bool pending = d->pending_count > 0;
+  if (!pending && std::strcmp(d->phase, "start") != 0 &&
+      std::strcmp(d->phase, "credentials_ready") != 0 &&
+      std::strcmp(d->phase, "backoff") != 0) return;
+  const auto generation = d->generation;
+  d->timer_due_at = DiagnosticNow() + 10;
+  std::weak_ptr<Stream> weak_this = shared_from_this();
+  diagnostic_timer_ = worker_queue_->EnqueueAfterDelay(
+      std::chrono::seconds(10), TimerId::ListenStreamDiagnostic, [weak_this, generation] {
+        auto stream = weak_this.lock();
+        if (!stream) return;
+        auto* self = static_cast<WatchStream*>(stream.get());
+        self->diagnostic_timer_ = {};
+        if (generation != DiagnosticGeneration()) return;
+        self->RecordStreamDiagnostic("progress");
+      });
+}
+
+void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
+  auto* d = GetDiagnostics();
+  if (!d) return;
+  const double now = DiagnosticNow();
+  double backoff_ms = 0;
+  if (std::strcmp(stage, "start") == 0) {
+    backoff_ms = d->backoff_at ? (now - d->backoff_at) * 1000 : 0;
+    d->backoff_at = 0;
+    d->started_at = now;
+    ++d->attempt;
+    d->responses = 0;
+    d->last_response_at = 0;
+    d->targets.clear();
+    d->pending_count = 0;
+    d->target_tracking_complete = true;
+  }
+  if (std::strcmp(stage, "backoff") == 0) d->backoff_at = now;
+  if (std::strcmp(stage, "backoff_cancelled") == 0) d->backoff_at = 0;
+  if (std::strcmp(stage, "close") == 0) d->last_error = error_code;
+  if (std::strcmp(stage, "progress") != 0 && std::strcmp(stage, "first_response") != 0 &&
+      std::strcmp(stage, "targets_current") != 0) d->phase = stage;
+
+  int pending = 0, unacknowledged = 0;
+  double oldest = 0;
+  for (const auto& entry : d->targets) {
+    const auto& target = entry.second;
+    if (!target.acknowledged) ++unacknowledged;
+    if (!target.current) { ++pending; oldest = std::max(oldest, now - target.sent_at); }
+  }
+  // Bounded lifecycle volume even during a rapid reconnect loop; progress is one event / 10 s.
+  if (now - d->window_at >= 10) { d->window_at = now; d->window_events = 0; }
+  if (d->window_events++ < 20) {
+    EmitDiagnostic(d->generation, "stream", stage, {
+      {"stream_id", static_cast<double>(d->stream_id)}, {"attempt", double(d->attempt)},
+      {"error_code", double(error_code)}, {"last_close_error_code", double(d->last_error)},
+      {"stream_open", IsOpen()}, {"stream_started", IsStarted()},
+      {"waiting_for_credentials", std::strcmp(d->phase, "start") == 0},
+      {"waiting_for_stream_open", std::strcmp(d->phase, "credentials_ready") == 0},
+      {"in_backoff", std::strcmp(d->phase, "backoff") == 0},
+      {"attempt_age_ms", d->started_at ? (now - d->started_at) * 1000 : -1},
+      {"backoff_elapsed_ms", backoff_ms}, {"response_count", double(d->responses)},
+      {"last_response_age_ms", d->last_response_at ? (now - d->last_response_at) * 1000 : -1},
+      {"observed_targets", double(d->targets.size())}, {"pending_current_targets", double(pending)},
+      {"unacknowledged_targets", double(unacknowledged)}, {"oldest_pending_target_ms", oldest * 1000},
+      {"target_tracking_complete", d->target_tracking_complete},
+      {"timer_lateness_ms", std::strcmp(stage, "progress") == 0 ? std::max(0.0, now - d->timer_due_at) * 1000 : 0},
+      {"suppressed_events", double(d->suppressed_events)}
+    });
+    d->suppressed_events = 0;
+  } else { ++d->suppressed_events; }
+  if (std::strcmp(stage, "close") == 0 || std::strcmp(stage, "backoff_cancelled") == 0 ||
+      (IsOpen() && pending == 0)) diagnostic_timer_.Cancel();
+  if (std::strcmp(stage, "close") != 0 && std::strcmp(stage, "backoff_cancelled") != 0)
+    ScheduleDiagnostic();
+}
 
 WatchStream::WatchStream(
     const std::shared_ptr<AsyncQueue>& async_queue,
@@ -62,6 +182,12 @@ WatchStream::WatchStream(
 void WatchStream::WatchQuery(const TargetData& query) {
   EnsureOnQueue();
 
+  if (auto* d = GetDiagnostics()) {
+    auto it = d->targets.find(query.target_id());
+    if (it == d->targets.end() || it->second.current) ++d->pending_count;
+    d->targets[query.target_id()] = {DiagnosticNow(), false, false};
+    ScheduleDiagnostic();
+  }
   auto request = watch_serializer_.EncodeWatchRequest(query);
   LOG_DEBUG("%s watch: %s", GetDebugDescription(), request.ToString());
   Write(MakeByteBuffer(request));
@@ -70,6 +196,14 @@ void WatchStream::WatchQuery(const TargetData& query) {
 void WatchStream::UnwatchTargetId(TargetId target_id) {
   EnsureOnQueue();
 
+  if (auto* d = GetDiagnostics()) {
+    auto it = d->targets.find(target_id);
+    if (it != d->targets.end()) {
+      if (!it->second.current) --d->pending_count;
+      d->targets.erase(it);
+    }
+    if (!d->pending_count) diagnostic_timer_.Cancel();
+  }
   auto request = watch_serializer_.EncodeUnwatchRequest(target_id);
 
   LOG_DEBUG("%s unwatch: %s", GetDebugDescription(), request.ToString());
@@ -110,6 +244,50 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
     return reader.status();
   }
 
+  if (auto* d = GetDiagnostics()) {
+    const double now = DiagnosticNow();
+    ++d->responses;
+    d->last_response_at = now;
+    bool became_current = false;
+    if (watch_change->type() == WatchChange::Type::TargetChange) {
+      const auto& change = static_cast<const WatchTargetChange&>(*watch_change);
+      auto update = [&](Diagnostics::Target& target) {
+        switch (change.state()) {
+          case WatchTargetChangeState::Added: target.acknowledged = true; break;
+          case WatchTargetChangeState::Current:
+            if (!target.current) { --d->pending_count; became_current = true; }
+            target.current = true; break;
+          case WatchTargetChangeState::Reset:
+            if (target.current) ++d->pending_count;
+            target.current = false; target.sent_at = now; break;
+          default: break;
+        }
+      };
+      if (change.target_ids().empty()) {
+        if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
+          d->targets.clear(); d->pending_count = 0;
+        } else {
+          for (auto& entry : d->targets) update(entry.second);
+        }
+      } else {
+        for (auto id : change.target_ids()) {
+          auto it = d->targets.find(id);
+          if (it == d->targets.end()) continue;
+          // A successful remove may acknowledge an earlier unwatch of a target
+          // that has already been re-added (e.g. an existence-filter reset).
+          if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
+            if (!it->second.current) --d->pending_count;
+            d->targets.erase(it);
+          }
+          else update(it->second);
+        }
+      }
+    }
+    if (d->responses == 1) RecordStreamDiagnostic("first_response");
+    if (became_current && d->pending_count == 0)
+      RecordStreamDiagnostic("targets_current");
+    ScheduleDiagnostic();
+  }
   callback_->OnWatchStreamChange(*watch_change, version);
 
   return Status::OK();
