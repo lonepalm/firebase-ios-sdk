@@ -311,7 +311,12 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
         if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
           d->targets.clear(); d->pending_count = 0; d->awaiting_snapshot = false;
         } else {
-          for (auto& entry : d->targets) update(entry.second);
+          for (auto& entry : d->targets) {
+            if (change.state() == WatchTargetChangeState::Current && !entry.second.acknowledged) {
+              continue;
+            }
+            update(entry.second);
+          }
         }
       } else {
         for (auto id : change.target_ids()) {
