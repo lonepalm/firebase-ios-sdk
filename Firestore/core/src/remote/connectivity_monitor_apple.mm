@@ -67,7 +67,7 @@ std::atomic<bool> read_tracking_enabled{false};
 void (^read_event_handler)(NSDictionary<NSString*, id>*) = nil;
 
 std::mutex error_tracking_mutex;
-std::atomic<bool> error_tracking_enabled{false};
+std::atomic<uint64_t> error_tracking_generation{0};
 void (^error_event_handler)(NSDictionary<NSString*, id>*) = nil;
 
 struct ActiveListenerEntry {
@@ -126,7 +126,10 @@ void SetReadEventHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
 void SetErrorEventHandler(void (^handler)(NSDictionary<NSString*, id>*)) {
   std::lock_guard<std::mutex> lock(error_tracking_mutex);
   error_event_handler = [handler copy];
-  error_tracking_enabled.store(handler != nil, std::memory_order_release);
+  const auto next =
+      (error_tracking_generation.load(std::memory_order_relaxed) + 2) & ~uint64_t{1};
+  error_tracking_generation.store(next | (handler ? 1 : 0),
+                                  std::memory_order_release);
 }
 
 NSDictionary<NSString*, NSArray<NSString*>*>* ActiveListenerPaths() {
@@ -215,13 +218,15 @@ void EmitReadEvent(const char* kind, const std::string& path, int32_t count,
 }
 
 bool ErrorTrackingEnabled() {
-  return error_tracking_enabled.load(std::memory_order_acquire);
+  return (error_tracking_generation.load(std::memory_order_acquire) & 1) != 0;
 }
 
 void EmitFirestoreError(const char* source, const char* operation,
                         const std::string& path, int32_t code,
                         const std::string& message) {
-  if (!ErrorTrackingEnabled()) return;
+  const uint64_t generation =
+      error_tracking_generation.load(std::memory_order_acquire);
+  if (!(generation & 1)) return;
   NSString* ns_source = @(source);
   NSString* ns_op = @(operation);
   NSString* ns_path = [NSString stringWithUTF8String:path.c_str()] ?: @"";
@@ -230,6 +235,9 @@ void EmitFirestoreError(const char* source, const char* operation,
     void (^handler)(NSDictionary<NSString*, id>*) = nil;
     {
       std::lock_guard<std::mutex> lock(error_tracking_mutex);
+      if (generation != error_tracking_generation.load(std::memory_order_acquire)) {
+        return;
+      }
       handler = error_event_handler;
     }
     if (!handler) return;
