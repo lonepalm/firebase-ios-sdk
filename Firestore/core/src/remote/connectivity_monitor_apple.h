@@ -73,7 +73,8 @@ void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id
 class ConnectivityMonitorApple : public ConnectivityMonitor {
  public:
   explicit ConnectivityMonitorApple(
-      const std::shared_ptr<util::AsyncQueue>& worker_queue);
+      const std::shared_ptr<util::AsyncQueue>& worker_queue,
+      bool start_path_monitor = true);
   ~ConnectivityMonitorApple() override;
 
   // Expose for testing. Test-only, must be called on the AsyncQueue.
@@ -99,7 +100,12 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
   // All diagnostic state below is confined to the Firestore worker queue.
   void RecordDiagnostic(uint64_t generation, double observed_at, double processed_at,
                         bool foreground, absl::optional<NetworkStatus> previous_status,
-                        bool callbacks_invoked);
+                        bool callbacks_invoked, NSString* action);
+  void HandlePathUpdate(NetworkStatus status, uint64_t generation, double observed_at);
+  void HandleDidEnterBackground(double backgrounded_at);
+  void HandleWillEnterForeground(uint64_t generation, double observed_at,
+                                 double foregrounded_at);
+
   uint64_t diagnostic_generation_ = 0;
   uint64_t diagnostic_monitor_id_ = 0;
   uint64_t diagnostic_foreground_id_ = 0;
@@ -107,11 +113,19 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
   double diagnostic_last_path_at_ = 0;
   bool diagnostic_awaiting_path_ = false;
 
+  // Retro-only background/debounce state, confined to the Firestore worker queue.
+  bool in_background_ = false;
+  double background_entered_at_ = 0;
+  bool path_changed_in_background_ = false;
+  absl::optional<NetworkStatus> pending_path_status_;
+  util::DelayedOperation path_debounce_timer_;
+
   nw_path_monitor_t monitor_ = nullptr;
   dispatch_queue_t monitor_queue_ = nullptr;
   std::shared_ptr<State> state_;
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
   id<NSObject> observer_ = nil;
+  id<NSObject> background_observer_ = nil;
 #endif
 };
 

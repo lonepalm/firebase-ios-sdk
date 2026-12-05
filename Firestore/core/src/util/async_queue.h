@@ -76,7 +76,10 @@ enum class TimerId {
   IndexBackfillDelay,
 
   // Retro-only; never scheduled unless diagnostics are explicitly enabled.
-  ListenStreamDiagnostic
+  ListenStreamDiagnostic,
+
+  // Retro-only; debounces transient Wi-Fi <-> cellular path updates.
+  ConnectivityDebounce
 };
 
 // A serial queue that executes given operations asynchronously, one at a time.

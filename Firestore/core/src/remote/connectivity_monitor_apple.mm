@@ -18,7 +18,10 @@
 
 #if defined(__APPLE__)
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <time.h>
 #include "Firestore/core/src/remote/retro_diagnostics.h"
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
@@ -37,6 +40,14 @@ namespace {
 
 using NetworkStatus = ConnectivityMonitor::NetworkStatus;
 using util::AsyncQueue;
+using util::TimerId;
+
+constexpr double kShortBackgroundRestartThresholdSeconds = 15.0;
+constexpr auto kInterfaceSwitchDebounceDelay = std::chrono::seconds(2);
+
+double ContinuousNow() {
+  return static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9;
+}
 
 // Even generations are disabled. Handler access is confined to the main thread;
 // worker callbacks only read this atomic and never retain an account's handler.
@@ -113,7 +124,8 @@ void EmitDiagnostic(uint64_t generation, const char* component, const char* stag
 
 void ConnectivityMonitorApple::RecordDiagnostic(
     uint64_t generation, double observed_at, double processed_at, bool foreground,
-    absl::optional<NetworkStatus> previous_status, bool callbacks_invoked) {
+    absl::optional<NetworkStatus> previous_status, bool callbacks_invoked,
+    NSString* action) {
   if (!(generation & 1) || generation != diagnostic_generation.load()) return;
 
   if (diagnostic_generation_ != generation) {
@@ -139,17 +151,14 @@ void ConnectivityMonitorApple::RecordDiagnostic(
     @"stored_status": StatusName(previous_status),
     @"status": StatusName(current_status()),
     @"connectivity_callbacks_invoked": @(callbacks_invoked),
+    @"action": action,
   } mutableCopy];
 
   if (foreground) {
-    properties[@"action"] = callbacks_invoked ? @"notify" :
-        (previous_status.has_value() ? @"skip_unavailable" : @"skip_unknown");
     if (diagnostic_last_path_at_ > 0) {
       properties[@"last_path_update_age_ms"] = @((processed_at - diagnostic_last_path_at_) * 1000);
     }
   } else {
-    properties[@"action"] = !previous_status.has_value() ? @"initialize" :
-        (callbacks_invoked ? @"notify" : @"unchanged");
     // A path callback received before foregrounding can be processed after it.
     if (diagnostic_foreground_at_ > 0 && observed_at >= diagnostic_foreground_at_) {
       properties[@"since_foreground_ms"] = @((observed_at - diagnostic_foreground_at_) * 1000);
@@ -168,65 +177,194 @@ void ConnectivityMonitorApple::RecordDiagnostic(
   });
 }
 
+void ConnectivityMonitorApple::HandlePathUpdate(
+    NetworkStatus status, uint64_t generation, double observed_at) {
+  const bool record = (generation & 1) && generation == diagnostic_generation.load();
+  const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
+  const auto previous_status = current_status();
+  bool notified = false;
+  NSString* action = @"unchanged";
+
+  if (!previous_status.has_value()) {
+    SetInitialStatus(status);
+    action = @"initialize";
+  } else if (in_background_) {
+    path_debounce_timer_.Cancel();
+    if (status != previous_status.value()) {
+      path_changed_in_background_ = true;
+      pending_path_status_ = status;
+      action = @"deferred_background";
+    } else if (pending_path_status_.has_value()) {
+      pending_path_status_ = status;
+      action = @"deferred_background";
+    }
+  } else if (status == previous_status.value()) {
+    // Returned to the already-active status before a debounce timer fired.
+    path_debounce_timer_.Cancel();
+    pending_path_status_.reset();
+    action = @"unchanged";
+  } else if (previous_status.value() != NetworkStatus::Unavailable &&
+             status != NetworkStatus::Unavailable) {
+    // Debounce transient Wi-Fi <-> cellular switches (e.g. Wi-Fi Assist) so
+    // brief flaps do not tear down an active listen stream.
+    pending_path_status_ = status;
+    path_debounce_timer_.Cancel();
+    std::weak_ptr<State> weak_state = state_;
+    path_debounce_timer_ = queue()->EnqueueAfterDelay(
+        kInterfaceSwitchDebounceDelay, TimerId::ConnectivityDebounce,
+        [raw_this = this, weak_state] {
+          if (weak_state.expired()) return;
+          raw_this->path_debounce_timer_ = {};
+          if (raw_this->in_background_ || !raw_this->pending_path_status_.has_value()) {
+            return;
+          }
+          const auto pending = raw_this->pending_path_status_.value();
+          raw_this->pending_path_status_.reset();
+          const auto prev = raw_this->current_status();
+          const auto gen = diagnostic_generation.load();
+          const bool rec = (gen & 1) != 0;
+          const double now = rec ? [NSProcessInfo processInfo].systemUptime : 0;
+          const bool changed = !prev.has_value() || prev.value() != pending;
+          raw_this->MaybeInvokeCallbacks(pending);
+          if (rec) {
+            raw_this->RecordDiagnostic(gen, now, now, false, prev, changed,
+                                       changed ? @"notify" : @"unchanged");
+          }
+        });
+    action = @"debounced";
+  } else {
+    // Offline <-> online transitions take effect immediately.
+    path_debounce_timer_.Cancel();
+    pending_path_status_.reset();
+    MaybeInvokeCallbacks(status);
+    notified = true;
+    action = @"notify";
+  }
+
+  if (record) {
+    RecordDiagnostic(generation, observed_at, processed_at, false, previous_status,
+                     notified, action);
+  }
+}
+
+void ConnectivityMonitorApple::HandleDidEnterBackground(double backgrounded_at) {
+  in_background_ = true;
+  background_entered_at_ = backgrounded_at;
+  path_debounce_timer_.Cancel();
+  path_changed_in_background_ = pending_path_status_.has_value();
+}
+
+void ConnectivityMonitorApple::HandleWillEnterForeground(
+    uint64_t generation, double observed_at, double foregrounded_at) {
+  const bool record = (generation & 1) && generation == diagnostic_generation.load();
+  const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
+  const bool was_in_background = in_background_;
+  const double bg_duration =
+      was_in_background ? std::max(0.0, foregrounded_at - background_entered_at_) : 0.0;
+  const bool path_changed = path_changed_in_background_;
+  const auto deferred_status = pending_path_status_;
+
+  in_background_ = false;
+  background_entered_at_ = 0;
+  path_changed_in_background_ = false;
+  pending_path_status_.reset();
+  path_debounce_timer_.Cancel();
+
+  const auto previous_status = current_status();
+  const auto effective_status = deferred_status.has_value() ? deferred_status : previous_status;
+
+  bool notify = false;
+  NSString* action = @"skip_unknown";
+  if (!effective_status.has_value()) {
+    action = @"skip_unknown";
+  } else if (effective_status.value() == NetworkStatus::Unavailable) {
+    if (deferred_status.has_value()) {
+      MaybeInvokeCallbacks(NetworkStatus::Unavailable);
+    }
+    action = @"skip_unavailable";
+  } else if (was_in_background &&
+             (bg_duration >= kShortBackgroundRestartThresholdSeconds || path_changed)) {
+    InvokeCallbacks(effective_status.value());
+    notify = true;
+    action = @"notify";
+  } else {
+    action = was_in_background ? @"skip_short_background" : @"skip_not_backgrounded";
+  }
+
+  if (record) {
+    RecordDiagnostic(generation, observed_at, processed_at, true, previous_status,
+                     notify, action);
+  }
+}
+
 ConnectivityMonitorApple::ConnectivityMonitorApple(
-    const std::shared_ptr<AsyncQueue>& worker_queue)
+    const std::shared_ptr<AsyncQueue>& worker_queue,
+    bool start_path_monitor)
     : ConnectivityMonitor{worker_queue}, state_{std::make_shared<State>()} {
   HARD_ASSERT(this->queue()->IsCurrentQueue(),
               "ConnectivityMonitorApple must be constructed on its AsyncQueue. "
               "See class comment for why.");
 
-  monitor_ = nw_path_monitor_create();
-  if (!monitor_) {
-    LOG_DEBUG("Failed to create network monitor.");
-    return;
-  }
-
-  dispatch_queue_attr_t attrs = dispatch_queue_attr_make_with_qos_class(
-      DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY,
-      DISPATCH_QUEUE_PRIORITY_DEFAULT);
-  monitor_queue_ = dispatch_queue_create(
-      "com.google.firebase.firestore.network.monitor", attrs);
-
-  nw_path_monitor_set_queue(monitor_, monitor_queue_);
-
   std::weak_ptr<State> weak_state = state_;
   std::weak_ptr<AsyncQueue> weak_queue = queue();
 
-  nw_path_monitor_set_update_handler(monitor_, ^(nw_path_t path) {
-    // Do not hold a strong ref to State across Enqueue. If this block held a
-    // strong ref, ~ConnectivityMonitorApple() could run to completion on the
-    // worker queue while the ref was still alive, and the enqueued inner lambda
-    // would then see weak_state as not expired and dereference a freed
-    // raw_this.
-    if (weak_state.expired()) return;
-    auto q = weak_queue.lock();
-    if (!q) return;
-    auto status = ToNetworkStatus(path);
-    const auto generation = diagnostic_generation.load();
-    const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
-    q->Enqueue([raw_this = this, weak_state, status, generation, observed_at]() {
-      // Reliable because this lambda and the destructor run on the same serial
-      // AsyncQueue.
+  if (start_path_monitor) {
+    monitor_ = nw_path_monitor_create();
+    if (!monitor_) {
+      LOG_DEBUG("Failed to create network monitor.");
+      return;
+    }
+
+    dispatch_queue_attr_t attrs = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY,
+        DISPATCH_QUEUE_PRIORITY_DEFAULT);
+    monitor_queue_ = dispatch_queue_create(
+        "com.google.firebase.firestore.network.monitor", attrs);
+
+    nw_path_monitor_set_queue(monitor_, monitor_queue_);
+
+    nw_path_monitor_set_update_handler(monitor_, ^(nw_path_t path) {
+      // Do not hold a strong ref to State across Enqueue. If this block held a
+      // strong ref, ~ConnectivityMonitorApple() could run to completion on the
+      // worker queue while the ref was still alive, and the enqueued inner lambda
+      // would then see weak_state as not expired and dereference a freed
+      // raw_this.
       if (weak_state.expired()) return;
+      auto q = weak_queue.lock();
+      if (!q) return;
+      auto status = ToNetworkStatus(path);
+      const auto generation = diagnostic_generation.load();
+      const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
+      q->Enqueue([raw_this = this, weak_state, status, generation, observed_at]() {
+        // Reliable because this lambda and the destructor run on the same serial
+        // AsyncQueue.
+        if (weak_state.expired()) return;
 
-      const bool record = (generation & 1) && generation == diagnostic_generation.load();
-      const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
-      const auto previous_status = raw_this->current_status();
-      if (!previous_status.has_value()) {
-        raw_this->SetInitialStatus(status);
-      } else {
-        raw_this->MaybeInvokeCallbacks(status);
-      }
-      if (record) {
-        raw_this->RecordDiagnostic(generation, observed_at, processed_at, false, previous_status,
-                                  previous_status.has_value() && previous_status.value() != status);
-      }
+        raw_this->HandlePathUpdate(status, generation, observed_at);
+      });
     });
-  });
 
-  nw_path_monitor_start(monitor_);
+    nw_path_monitor_start(monitor_);
+  }
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+  this->background_observer_ = [[NSNotificationCenter defaultCenter]
+      addObserverForName:UIApplicationDidEnterBackgroundNotification
+                  object:nil
+                   queue:[NSOperationQueue mainQueue]
+              usingBlock:^(NSNotification* note) {
+                (void)note;
+                if (weak_state.expired()) return;
+                auto q = weak_queue.lock();
+                if (!q) return;
+
+                const double backgrounded_at = ContinuousNow();
+                q->Enqueue([raw_this = this, weak_state, backgrounded_at] {
+                  if (weak_state.expired()) return;
+                  raw_this->HandleDidEnterBackground(backgrounded_at);
+                });
+              }];
+
   this->observer_ = [[NSNotificationCenter defaultCenter]
       addObserverForName:UIApplicationWillEnterForegroundNotification
                   object:nil
@@ -240,23 +378,15 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
                 auto q = weak_queue.lock();
                 if (!q) return;
 
+                const double foregrounded_at = ContinuousNow();
                 const auto generation = diagnostic_generation.load();
                 const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
-                q->Enqueue([raw_this = this, weak_state, generation, observed_at] {
+                q->Enqueue([raw_this = this, weak_state, generation, observed_at, foregrounded_at] {
                   // Reliable because this lambda and the destructor run on the
                   // same serial AsyncQueue (see update handler above).
                   if (weak_state.expired()) return;
 
-                  const bool record = (generation & 1) && generation == diagnostic_generation.load();
-                  const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
-                  const auto status = raw_this->current_status();
-                  const bool notify = status.has_value() && status.value() != NetworkStatus::Unavailable;
-                  if (notify) {
-                    raw_this->InvokeCallbacks(status.value());
-                  }
-                  if (record) {
-                    raw_this->RecordDiagnostic(generation, observed_at, processed_at, true, status, notify);
-                  }
+                  raw_this->HandleWillEnterForeground(generation, observed_at, foregrounded_at);
                 });
               }];
 #endif
@@ -267,7 +397,13 @@ ConnectivityMonitorApple::~ConnectivityMonitorApple() {
               "ConnectivityMonitorApple must be destroyed on its AsyncQueue. "
               "See class comment for why.");
 
+  path_debounce_timer_.Cancel();
+
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+  if (this->background_observer_) {
+    [[NSNotificationCenter defaultCenter] removeObserver:this->background_observer_];
+    this->background_observer_ = nil;
+  }
   if (this->observer_) {
     [[NSNotificationCenter defaultCenter] removeObserver:this->observer_];
     this->observer_ = nil;

@@ -305,6 +305,7 @@ std::shared_ptr<grpc::Channel> GrpcConnection::CreateChannel() const {
   // the OS will usually notify gRPC when a connection dies. But not always.
   // This acts as a failsafe.)
   args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 30 * 1000);
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10 * 1000);
 
   // Increase the max message size to 17MB, to support 16MB documents
   // + overhead.
