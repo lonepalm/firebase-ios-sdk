@@ -319,8 +319,16 @@ void Datastore::RunAggregateQueryWithCredentials(
                                ? ("/[collection-group]/" + *query.collection_group())
                                : query.path().CanonicalString();
 
+  std::vector<std::string> count_aliases;
+  for (const auto& agg : aggregates) {
+    if (agg.op == AggregateField::OpKind::Count) {
+      count_aliases.push_back(agg.alias.StringValue());
+    }
+  }
+
   call->Start([this, call, callback, query_path = std::move(query_path),
-               aliasMap = std::move(aliasMap)](
+               aliasMap = std::move(aliasMap),
+               count_aliases = std::move(count_aliases)](
                   const StatusOr<grpc::ByteBuffer>& result) {
     LogGrpcCallFinished("RunAggregationQuery", call, result.status());
     HandleCallStatus(result.status());
@@ -330,17 +338,15 @@ void Datastore::RunAggregateQueryWithCredentials(
           result.ValueOrDie(), aliasMap);
       if (decoded.ok() && ReadTrackingEnabled()) {
         int64_t max_count = 0;
-        google_firestore_v1_Value obj = decoded.ValueOrDie().Get();
-        if (obj.which_value_type == google_firestore_v1_Value_map_value_tag) {
-          const auto& map = obj.map_value;
-          for (pb_size_t i = 0; i < map.fields_count; ++i) {
-            const auto& val = map.fields[i].value;
-            if (val.which_value_type ==
-                google_firestore_v1_Value_integer_value_tag) {
-              if (val.integer_value > max_count) {
-                max_count = val.integer_value;
-              }
-            }
+        const auto& result_obj = decoded.ValueOrDie();
+        for (const auto& alias : count_aliases) {
+          absl::optional<google_firestore_v1_Value> val =
+              result_obj.Get(alias);
+          if (val.has_value() &&
+              val->which_value_type ==
+                  google_firestore_v1_Value_integer_value_tag &&
+              val->integer_value > max_count) {
+            max_count = val->integer_value;
           }
         }
         int32_t billed_reads =

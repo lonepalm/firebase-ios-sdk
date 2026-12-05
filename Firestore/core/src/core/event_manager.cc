@@ -100,7 +100,7 @@ model::TargetId EventManager::AddQueryListener(
       listener->listens_to_remote_store() &&
       !listener->listen_options().wait_for_sync_when_online() &&
       query_info.target_id != 0) {
-    remote::MarkTargetOneShot(query_info.target_id, false);
+    query_event_source_->ClearTargetOneShot(query_info.target_id);
   }
   return query_info.target_id;
 }

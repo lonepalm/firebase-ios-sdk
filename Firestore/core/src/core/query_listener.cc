@@ -90,6 +90,10 @@ QueryListener::QueryListener(QueryOrPipeline query,
   if (query_.IsPipeline()) {
     query_ = QueryOrPipeline(query_.pipeline().WithListenOptions(options_));
   }
+  if (!options_.wait_for_sync_when_online() &&
+      remote::ListenerDiagnosticGeneration()) {
+    created_at_ = remote::DiagnosticNow();
+  }
 }
 
 QueryListener::~QueryListener() {
@@ -115,9 +119,11 @@ void QueryListener::RegisterTracking() {
   if (generation) {
     diagnostic_generation_ = generation;
     diagnostic_listener_id_ = remote::NextDiagnosticID();
+    const double started_at =
+        created_at_ > 0 ? created_at_ : remote::DiagnosticNow();
     remote::EmitListenerDiagnostic(generation, diagnostic_listener_id_, "added",
                                    is_document ? "document" : "query", path,
-                                   false, false, 0, 0);
+                                   false, false, 0, started_at);
   }
 }
 

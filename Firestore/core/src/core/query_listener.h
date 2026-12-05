@@ -124,6 +124,7 @@ class QueryListener {
   bool registered_active_ = false;
   uint64_t diagnostic_listener_id_ = 0;
   uint64_t diagnostic_generation_ = 0;
+  double created_at_ = 0;
 };
 
 }  // namespace core
