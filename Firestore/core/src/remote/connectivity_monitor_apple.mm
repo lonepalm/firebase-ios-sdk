@@ -167,11 +167,8 @@ double DiagnosticNow() { return [NSProcessInfo processInfo].systemUptime; }
 thread_local SnapshotDeliveryDiagnostic snapshot_delivery;
 SnapshotDeliveryDiagnostic CurrentSnapshotDeliveryDiagnostic() {
   const uint64_t g = snapshot_delivery.generation;
-  if (!g) return SnapshotDeliveryDiagnostic{};
-  if (g == DiagnosticGeneration() || g == ListenerDiagnosticGeneration()) {
-    return snapshot_delivery;
-  }
-  return SnapshotDeliveryDiagnostic{};
+  return (g && g == ListenerDiagnosticGeneration()) ? snapshot_delivery
+                                                    : SnapshotDeliveryDiagnostic{};
 }
 SnapshotDeliveryDiagnostic SetSnapshotDeliveryDiagnostic(SnapshotDeliveryDiagnostic value) {
   const auto previous = snapshot_delivery;
