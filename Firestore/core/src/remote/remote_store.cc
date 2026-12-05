@@ -588,23 +588,25 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
 void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
   HARD_ASSERT(!change.cause().ok(), "Handling target error without a cause");
 
-  // Ignore targets that have been removed already.
   bool released_slot = false;
   for (TargetId target_id : change.target_ids()) {
+    // Release pacing state even if the listener was already canceled locally;
+    // OnWatchStreamChange returns early on errored Removed responses.
+    watch_listen_order_.erase(target_id);
+    queued_watch_targets_.erase(target_id);
+    watch_purpose_overrides_.erase(target_id);
+    sent_watch_targets_.erase(target_id);
+    acknowledged_watch_targets_.erase(target_id);
+    pending_unwatch_counts_.erase(target_id);
+    in_flight_high_priority_targets_.erase(target_id);
+    in_flight_reconnect_targets_.erase(target_id);
+    if (in_flight_watch_targets_.erase(target_id) > 0) {
+      released_slot = true;
+    }
+
     auto found = listen_targets_.find(target_id);
     if (found != listen_targets_.end()) {
       listen_targets_.erase(found);
-      watch_listen_order_.erase(target_id);
-      queued_watch_targets_.erase(target_id);
-      watch_purpose_overrides_.erase(target_id);
-      sent_watch_targets_.erase(target_id);
-      acknowledged_watch_targets_.erase(target_id);
-      pending_unwatch_counts_.erase(target_id);
-      in_flight_high_priority_targets_.erase(target_id);
-      in_flight_reconnect_targets_.erase(target_id);
-      if (in_flight_watch_targets_.erase(target_id) > 0) {
-        released_slot = true;
-      }
       watch_change_aggregator_->RemoveTarget(target_id);
       sync_engine_->HandleRejectedListen(target_id, change.cause());
     }
