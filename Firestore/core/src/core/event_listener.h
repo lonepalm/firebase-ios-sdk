@@ -22,7 +22,6 @@
 #include <utility>
 
 #include "Firestore/core/src/util/executor.h"
-#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/status_fwd.h"
 #include "Firestore/core/src/util/statusor.h"
 #include "absl/memory/memory.h"
@@ -141,21 +140,6 @@ void AsyncEventListener<T>::OnEvent(util::StatusOr<T> maybe_value) {
   // until the executor gets around to calling.
   std::shared_ptr<AsyncEventListener<T>> shared_this = this->shared_from_this();
 
-  const auto generation = remote::DiagnosticGeneration();
-  if (generation) {
-    const double ready_at = remote::DiagnosticNow();
-    executor_->Execute([shared_this, maybe_value, generation, ready_at]() {
-      std::lock_guard<std::recursive_mutex> lock(shared_this->mutex_);
-      if (!shared_this->muted_) {
-        const bool record = generation == remote::DiagnosticGeneration();
-        remote::ScopedSnapshotDeliveryDiagnostic context(
-            record ? remote::SnapshotDeliveryDiagnostic{generation, ready_at, remote::DiagnosticNow()}
-                   : remote::SnapshotDeliveryDiagnostic{});
-        shared_this->delegate_->OnEvent(std::move(maybe_value));
-      }
-    });
-    return;
-  }
   executor_->Execute([shared_this, maybe_value]() {
     std::lock_guard<std::recursive_mutex> lock(shared_this->mutex_);
     if (!shared_this->muted_) {

@@ -1,4 +1,5 @@
-// Retro-only, opt-in diagnostics. No document paths, payloads, or credentials.
+// Retro-only, opt-in diagnostics and local read/listener tracking hooks.
+// Paths are only delivered to in-process app callbacks, never sent off-device.
 #ifndef FIRESTORE_CORE_SRC_REMOTE_RETRO_DIAGNOSTICS_H_
 #define FIRESTORE_CORE_SRC_REMOTE_RETRO_DIAGNOSTICS_H_
 #include <cstdint>
