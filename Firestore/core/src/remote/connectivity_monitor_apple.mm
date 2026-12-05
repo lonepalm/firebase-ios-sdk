@@ -21,11 +21,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <time.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include "Firestore/core/src/remote/retro_diagnostics.h"
 
@@ -76,9 +76,6 @@ struct ActiveListenerEntry {
 };
 std::mutex active_listeners_mutex;
 std::unordered_map<const void*, ActiveListenerEntry> active_listeners;
-
-std::mutex one_shot_targets_mutex;
-std::unordered_set<int32_t> one_shot_targets;
 
 NSString* StatusName(absl::optional<NetworkStatus> status) {
   if (!status.has_value()) return @"unknown";
@@ -263,15 +260,18 @@ void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
                             bool has_pending_writes, int32_t doc_count,
                             double ready_at) {
   if (!generation || generation != ListenerDiagnosticGeneration()) return;
+  const bool is_snapshot = (std::strcmp(stage, "snapshot") == 0);
+  const bool is_added = (std::strcmp(stage, "added") == 0);
   NSString* ns_stage = @(stage);
   NSString* ns_source = @(source);
   NSString* ns_path = [NSString stringWithUTF8String:path.c_str()] ?: @"";
   dispatch_async(dispatch_get_main_queue(), ^{
     if (generation != ListenerDiagnosticGeneration() || !listener_diagnostic_handler) return;
     ScopedSnapshotDeliveryDiagnostic delivery_scope(
-        ready_at > 0 ? SnapshotDeliveryDiagnostic{generation, ready_at, DiagnosticNow()}
-                     : SnapshotDeliveryDiagnostic{});
-    listener_diagnostic_handler(@{
+        (is_snapshot && ready_at > 0)
+            ? SnapshotDeliveryDiagnostic{generation, ready_at, DiagnosticNow()}
+            : SnapshotDeliveryDiagnostic{});
+    NSMutableDictionary<NSString*, id>* payload = [@{
       @"listener_id": @(listener_id),
       @"stage": ns_stage,
       @"source": ns_source,
@@ -279,27 +279,12 @@ void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
       @"is_from_cache": @(from_cache),
       @"has_pending_writes": @(has_pending_writes),
       @"document_count": @(doc_count),
-    });
+    } mutableCopy];
+    if (is_added && ready_at > 0) {
+      payload[@"started_at"] = @(ready_at);
+    }
+    listener_diagnostic_handler(payload);
   });
-}
-
-void MarkTargetOneShot(int32_t target_id, bool is_one_shot) {
-  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
-  if (is_one_shot) {
-    one_shot_targets.insert(target_id);
-  } else {
-    one_shot_targets.erase(target_id);
-  }
-}
-
-bool IsTargetOneShot(int32_t target_id) {
-  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
-  return one_shot_targets.count(target_id) > 0;
-}
-
-void ClearTargetOneShot(int32_t target_id) {
-  std::lock_guard<std::mutex> lock(one_shot_targets_mutex);
-  one_shot_targets.erase(target_id);
 }
 
 thread_local bool current_listen_is_one_shot = false;

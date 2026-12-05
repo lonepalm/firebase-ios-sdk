@@ -192,7 +192,7 @@ void RemoteStore::Listen(TargetData target_data) {
   listen_targets_[target_key] = std::move(target_data);
   watch_listen_order_[target_key] = ++next_watch_listen_order_;
   if (ReadTrackingEnabled() && IsCurrentListenOneShot()) {
-    MarkTargetOneShot(target_key, true);
+    one_shot_watch_targets_.insert(target_key);
   }
 
   if (ShouldStartWatchStream()) {
@@ -220,8 +220,8 @@ void RemoteStore::StopListening(TargetId target_id) {
     watch_target_received_doc_.erase(target_id);
     watch_targets_awaiting_current_.erase(target_id);
   }
-  if (ReadTrackingEnabled()) {
-    ClearTargetOneShot(target_id);
+  if (!one_shot_watch_targets_.empty()) {
+    one_shot_watch_targets_.erase(target_id);
   }
   const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
   acknowledged_watch_targets_.erase(target_id);
@@ -252,6 +252,10 @@ void RemoteStore::StopListening(TargetId target_id) {
   }
 }
 
+void RemoteStore::ClearTargetOneShot(TargetId target_id) {
+  one_shot_watch_targets_.erase(target_id);
+}
+
 void RemoteStore::SendWatchRequest(const TargetData& target_data) {
   // We need to increment the expected number of pending responses we're due
   // from watch so we wait for the ack to process any messages from this target.
@@ -271,7 +275,7 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
     bool is_document = false;
     std::string path =
         TargetTrackingPath(target_data.target_or_pipeline(), &is_document);
-    const bool is_one_shot = IsTargetOneShot(target_id);
+    const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
     EmitReadEvent(is_one_shot ? "oneshot_target_sent" : "listen_target_sent",
                   path, 1, is_document, is_resumed);
   }
@@ -529,7 +533,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             bool is_document = false;
             std::string path = TargetTrackingPath(
                 found->second.target_or_pipeline(), &is_document);
-            const bool is_one_shot = IsTargetOneShot(target_id);
+            const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
             EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty", path,
                           1, is_document, false);
           }
@@ -639,14 +643,14 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             if (watch_target_is_cold_.count(target_id) > 0) {
               watch_target_received_doc_[target_id] = true;
             }
-            const bool is_one_shot = IsTargetOneShot(target_id);
+            const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
             EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc", doc_path,
                           1, is_doc_target(target_id), false);
           }
           // A found document removed from a filtered query (updated out of the
           // result set) is billed as a read by Firestore.
           for (TargetId target_id : doc_change.removed_target_ids()) {
-            const bool is_one_shot = IsTargetOneShot(target_id);
+            const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
             EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc", doc_path,
                           1, is_doc_target(target_id), false);
           }
@@ -657,7 +661,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         // distinguish an update-out-of-query (billed) from a delete (unbilled).
         std::string doc_path = doc_change.document_key().ToString();
         for (TargetId target_id : doc_change.removed_target_ids()) {
-          const bool is_one_shot = IsTargetOneShot(target_id);
+          const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
           EmitReadEvent(is_one_shot ? "oneshot_removed_ambiguous"
                                     : "listen_removed_ambiguous",
                         doc_path, 1, is_doc_target(target_id), false);
@@ -774,8 +778,8 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
       watch_target_received_doc_.erase(target_id);
       watch_targets_awaiting_current_.erase(target_id);
     }
-    if (ReadTrackingEnabled()) {
-      ClearTargetOneShot(target_id);
+    if (!one_shot_watch_targets_.empty()) {
+      one_shot_watch_targets_.erase(target_id);
     }
     sent_watch_targets_.erase(target_id);
     acknowledged_watch_targets_.erase(target_id);

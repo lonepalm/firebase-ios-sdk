@@ -174,6 +174,7 @@ class RemoteStore : public TargetMetadataProvider,
    * It is an error if the given target id is not being listened to.
    */
   void StopListening(model::TargetId target_id);
+  void ClearTargetOneShot(model::TargetId target_id);
 
   /**
    * Attempts to fill our write pipeline with writes from the `LocalStore`.
@@ -325,6 +326,7 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_map<model::TargetId, bool> watch_target_is_cold_;
   std::unordered_map<model::TargetId, bool> watch_target_received_doc_;
   std::unordered_set<model::TargetId> watch_targets_awaiting_current_;
+  std::unordered_set<model::TargetId> one_shot_watch_targets_;
 
   /**
    * A list of up to `kMaxPendingWrites` writes that we have fetched from the

@@ -98,6 +98,13 @@ class QueryEventSource {
    * to the remote store, while still listening to the cache.
    */
   virtual void StopListeningToRemoteStoreOnly(const QueryOrPipeline& query) = 0;
+
+  /**
+   * Clears one-shot read attribution for a target when a persistent listener
+   * joins an already-open target.
+   */
+  virtual void ClearTargetOneShot(model::TargetId) {
+  }
 };
 
 /**
@@ -131,6 +138,7 @@ class SyncEngine : public remote::RemoteStoreCallback, public QueryEventSource {
   void StopListening(const QueryOrPipeline& query,
                      bool should_stop_remote_listening = true) override;
   void StopListeningToRemoteStoreOnly(const QueryOrPipeline& query) override;
+  void ClearTargetOneShot(model::TargetId target_id) override;
 
   /**
    * Initiates the write of local mutation batch which involves adding the

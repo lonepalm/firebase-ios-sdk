@@ -190,6 +190,12 @@ void SyncEngine::StopListeningToRemoteStoreOnly(const QueryOrPipeline& query) {
                                 /** should_stop_remote_listening= */ true);
 }
 
+void SyncEngine::ClearTargetOneShot(model::TargetId target_id) {
+  if (remote_store_) {
+    remote_store_->ClearTargetOneShot(target_id);
+  }
+}
+
 void SyncEngine::StopListeningAndReleaseTarget(
     const QueryOrPipeline& query,
     bool last_listen,

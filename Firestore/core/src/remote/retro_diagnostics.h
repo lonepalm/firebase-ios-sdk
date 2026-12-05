@@ -38,9 +38,6 @@ void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
                             const std::string& path, bool from_cache,
                             bool has_pending_writes, int32_t doc_count,
                             double ready_at);
-void MarkTargetOneShot(int32_t target_id, bool is_one_shot);
-bool IsTargetOneShot(int32_t target_id);
-void ClearTargetOneShot(int32_t target_id);
 bool IsCurrentListenOneShot();
 bool SetCurrentListenOneShot(bool value);
 #else
@@ -62,9 +59,6 @@ inline void UnregisterActiveListener(const void*) {}
 inline void EmitListenerDiagnostic(uint64_t, uint64_t, const char*, const char*,
                                    const std::string&, bool, bool, int32_t,
                                    double) {}
-inline void MarkTargetOneShot(int32_t, bool) {}
-inline bool IsTargetOneShot(int32_t) { return false; }
-inline void ClearTargetOneShot(int32_t) {}
 inline bool IsCurrentListenOneShot() { return false; }
 inline bool SetCurrentListenOneShot(bool) { return false; }
 #endif
