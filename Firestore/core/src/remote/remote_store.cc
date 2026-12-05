@@ -316,6 +316,15 @@ void RemoteStore::EnqueueWatchTarget(
   if (purpose_override.has_value()) {
     watch_purpose_overrides_[target_id] = *purpose_override;
   }
+  if (ambiguous_unwatch_targets_.count(target_id)) {
+    // A late REMOVE for this ID is indistinguishable from rejection of a new
+    // add. Replay active listens on a fresh watch stream before reusing the ID.
+    restarting_watch_stream_ = true;
+    watch_stream_->Stop();
+    restarting_watch_stream_ = false;
+    StartWatchStream();
+    return;
+  }
   // Hold a replacement add until any queued or in-flight unwatch for this
   // target ID is acknowledged so rapid detach/reattach cycles on the same
   // persisted ID cannot bypass the pacing budget.
@@ -486,6 +495,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   in_flight_reconnect_targets_.clear();
   acknowledged_watch_targets_.clear();
   pending_unwatch_counts_.clear();
+  ambiguous_unwatch_targets_.clear();
   deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
   prefer_unwatch_next_ = false;
@@ -506,6 +516,7 @@ void RemoteStore::OnWatchStreamOpen() {
   in_flight_reconnect_targets_.clear();
   acknowledged_watch_targets_.clear();
   pending_unwatch_counts_.clear();
+  ambiguous_unwatch_targets_.clear();
   deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
   prefer_unwatch_next_ = false;
@@ -538,6 +549,10 @@ void RemoteStore::OnWatchStreamOpen() {
 }
 
 void RemoteStore::OnWatchStreamClose(const Status& status) {
+  if (restarting_watch_stream_) {
+    CleanUpWatchStreamState();
+    return;
+  }
   if (status.ok()) {
     // Graceful stop (due to Stop() or idle timeout). Make sure that's
     // desirable.
@@ -623,6 +638,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
       } else if (watch_target_change.state() == WatchTargetChangeState::Reset) {
         if (ReadTrackingEnabled()) {
           auto mark_reset_cold = [&](TargetId target_id) {
+            if (!watch_change_aggregator_->IsActiveTarget(target_id)) return;
             watch_target_is_cold_[target_id] = true;
             watch_target_received_doc_[target_id] = false;
             watch_targets_awaiting_current_.insert(target_id);
@@ -640,6 +656,12 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
       } else if (watch_target_change.state() ==
                  WatchTargetChangeState::Removed) {
         for (TargetId target_id : watch_target_change.target_ids()) {
+          if (ambiguous_unwatch_targets_.erase(target_id)) {
+            // The old unwatch has now replied. Its target state was already
+            // removed on rejection, so discard the aggregator's unmatched ACK.
+            watch_change_aggregator_->RemoveTarget(target_id);
+            continue;
+          }
           auto it = pending_unwatch_counts_.find(target_id);
           if (it != pending_unwatch_counts_.end()) {
             if (--it->second <= 0) {
@@ -826,12 +848,26 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
 
   bool released_slot = false;
   for (TargetId target_id : change.target_ids()) {
-    // Release pacing state even if the listener was already canceled locally;
-    // OnWatchStreamChange returns early on errored Removed responses.
-    watch_listen_order_.erase(target_id);
-    queued_watch_targets_.erase(target_id);
+    const bool rejected_active_listen = sent_watch_targets_.erase(target_id) > 0;
     queued_unwatch_targets_.erase(target_id);
-    deferred_reattach_targets_.erase(target_id);
+    if (pending_unwatch_counts_.erase(target_id)) {
+      // This could be rejection of the old listen with its unwatch reply still
+      // to come. Other IDs can continue using this stream.
+      ambiguous_unwatch_targets_.insert(target_id);
+    } else {
+      ambiguous_unwatch_targets_.erase(target_id);
+    }
+    watch_change_aggregator_->RemoveTarget(target_id);
+    acknowledged_watch_targets_.erase(target_id);
+    in_flight_high_priority_targets_.erase(target_id);
+    in_flight_reconnect_targets_.erase(target_id);
+    if (in_flight_watch_targets_.erase(target_id)) {
+      released_slot = true;
+    }
+
+    if (!rejected_active_listen) continue;
+
+    watch_listen_order_.erase(target_id);
     watch_purpose_overrides_.erase(target_id);
     if (!watch_target_is_cold_.empty()) {
       watch_target_is_cold_.erase(target_id);
@@ -841,20 +877,13 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
     if (!one_shot_watch_targets_.empty()) {
       one_shot_watch_targets_.erase(target_id);
     }
-    sent_watch_targets_.erase(target_id);
-    acknowledged_watch_targets_.erase(target_id);
-    pending_unwatch_counts_.erase(target_id);
-    in_flight_high_priority_targets_.erase(target_id);
-    in_flight_reconnect_targets_.erase(target_id);
-    if (in_flight_watch_targets_.erase(target_id) > 0) {
-      released_slot = true;
-    }
+    listen_targets_.erase(target_id);
+    sync_engine_->HandleRejectedListen(target_id, change.cause());
+  }
 
-    auto found = listen_targets_.find(target_id);
-    if (found != listen_targets_.end()) {
-      listen_targets_.erase(found);
-      watch_change_aggregator_->RemoveTarget(target_id);
-      sync_engine_->HandleRejectedListen(target_id, change.cause());
+  for (TargetId target_id : change.target_ids()) {
+    if (deferred_reattach_targets_.erase(target_id)) {
+      EnqueueWatchTarget(target_id, /*high_priority=*/true);
     }
   }
   if (released_slot) {
@@ -1063,6 +1092,9 @@ DocumentKeySet RemoteStore::GetRemoteKeysForTarget(TargetId target_id) const {
 
 absl::optional<TargetData> RemoteStore::GetTargetDataForTarget(
     TargetId target_id) const {
+  // The aggregator must not accept changes for a retired watch while a new
+  // local listener with the same persisted ID waits for the unwatch to drain.
+  if (!sent_watch_targets_.count(target_id)) return absl::nullopt;
   auto found = listen_targets_.find(target_id);
   return found != listen_targets_.end() ? found->second
                                         : absl::optional<TargetData>{};

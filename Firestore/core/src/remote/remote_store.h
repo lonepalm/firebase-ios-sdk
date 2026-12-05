@@ -324,6 +324,8 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_set<model::TargetId> acknowledged_watch_targets_;
   std::unordered_map<model::TargetId, int> pending_unwatch_counts_;
   std::unordered_set<model::TargetId> deferred_reattach_targets_;
+  std::unordered_set<model::TargetId> ambiguous_unwatch_targets_;
+  bool restarting_watch_stream_ = false;
   bool prefer_unwatch_next_ = false;
   std::unordered_map<model::TargetId, local::QueryPurpose>
       watch_purpose_overrides_;

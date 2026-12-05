@@ -348,6 +348,17 @@ class WatchChangeAggregator {
    */
   void RecordPendingTargetRequest(model::TargetId target_id);
 
+  /**
+   * Returns true if the given `target_id` is active. Active targets are those
+   * for which there are no pending requests to add a listen and are in the
+   * current list of targets the client cares about.
+   *
+   * Clients can repeatedly listen and stop listening to targets, so this check
+   * is useful in preventing race conditions for a target where events arrive
+   * but the server hasn't yet acknowledged the intended change in state.
+   */
+  bool IsActiveTarget(model::TargetId target_id) const;
+
  private:
   /**
    * Returns all `TargetId`s that the watch change applies to: either the
@@ -386,17 +397,6 @@ class WatchChangeAggregator {
   // PORTING NOTE: this method exists only for consistency with other platforms;
   // in C++, it's pretty much unnecessary.
   TargetState& EnsureTargetState(model::TargetId target_id);
-
-  /**
-   * Returns true if the given `target_id` is active. Active targets are those
-   * for which there are no pending requests to add a listen and are in the
-   * current list of targets the client cares about.
-   *
-   * Clients can repeatedly listen and stop listening to targets, so this check
-   * is useful in preventing race conditions for a target where events arrive
-   * but the server hasn't yet acknowledged the intended change in state.
-   */
-  bool IsActiveTarget(model::TargetId target_id) const;
 
   /**
    * Returns the `TargetData` for an active target (i.e., a target that the user
