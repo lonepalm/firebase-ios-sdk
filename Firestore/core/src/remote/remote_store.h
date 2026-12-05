@@ -312,6 +312,7 @@ class RemoteStore : public TargetMetadataProvider,
   // queue; reset whenever the watch stream is torn down except listen order).
   uint64_t next_watch_listen_order_ = 0;
   std::unordered_map<model::TargetId, uint64_t> watch_listen_order_;
+  size_t documents_ahead_of_query_ = 0;
   std::deque<model::TargetId> document_watch_targets_;
   std::deque<model::TargetId> high_priority_watch_targets_;
   std::deque<model::TargetId> reconnect_watch_targets_;
