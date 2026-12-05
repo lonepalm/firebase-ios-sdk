@@ -92,7 +92,8 @@ let packageTraits = Set<Trait>([
   let isFirestoreTraitConditionSupported = false
 #endif // compiler(>=6.3)
 
-let shouldUseSourceFirestore = Context.environment["FIREBASE_SOURCE_FIRESTORE"] != nil
+// Retro builds its patched Firestore core with the release's original binary transport.
+let shouldUseSourceFirestore = true
 
 let package = Package(
   name: "Firebase",
@@ -1478,37 +1479,12 @@ func googleAppMeasurementDependency() -> Package.Dependency {
 }
 
 func abseilDependency() -> Package.Dependency {
-  let packageInfo: (url: String, range: Range<Version>)
-
-  // If building Firestore from source, abseil will need to be built as source
-  // as the headers in the binary version of abseil are unusable.
-  if shouldUseSourceFirestore {
-    packageInfo = (
-      "https://github.com/firebase/abseil-cpp-SwiftPM.git",
-      "0.20250512.1" ..< "0.20250513.0"
-    )
-  } else {
-    packageInfo = (
-      "https://github.com/google/abseil-cpp-binary.git",
-      "1.2025051202.0" ..< "1.2025051300.0"
-    )
-  }
-
-  return .package(url: packageInfo.url, packageInfo.range)
+  return .package(url: "https://github.com/google/abseil-cpp-binary.git",
+                  exact: "1.2025051202.0")
 }
 
 func grpcDependency() -> Package.Dependency {
-  let packageInfo: (url: String, range: Range<Version>)
-
-  // If building Firestore from source, abseil will need to be built as source
-  // as the headers in the binary version of abseil are unusable.
-  if shouldUseSourceFirestore {
-    packageInfo = ("https://github.com/grpc/grpc-ios.git", "1.83.1" ..< "1.84.0")
-  } else {
-    packageInfo = ("https://github.com/google/grpc-binary.git", "1.83.1" ..< "1.84.0")
-  }
-
-  return .package(url: packageInfo.url, packageInfo.range)
+  return .package(url: "https://github.com/google/grpc-binary.git", exact: "1.83.1")
 }
 
 func firestoreWrapperTarget() -> Target {
@@ -1552,9 +1528,9 @@ func firestoreTargets() -> [Target] {
           "FirebaseCore",
           "leveldb",
           .product(name: "nanopb", package: "nanopb"),
-          .product(name: "abseil", package: "abseil-cpp-SwiftPM",
+          .product(name: "abseil", package: "abseil-cpp-binary",
                    condition: firestoreTraitDependencyCondition()),
-          .product(name: "gRPC-cpp", package: "grpc-ios",
+          .product(name: "gRPC-C++", package: "grpc-binary",
                    condition: firestoreTraitDependencyCondition()),
         ],
         path: "Firestore",
