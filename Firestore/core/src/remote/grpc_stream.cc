@@ -16,12 +16,14 @@
 
 #include "Firestore/core/src/remote/grpc_stream.h"
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <optional>
 
 #include "Firestore/core/src/remote/grpc_connection.h"
 #include "Firestore/core/src/remote/grpc_util.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/hard_assert.h"
 #include "Firestore/core/src/util/log.h"
 #include "Firestore/core/src/util/status.h"
@@ -58,8 +60,29 @@ using Type = GrpcCompletion::Type;
 
 namespace internal {
 
+void BufferedWriter::EnableDiagnostics(uint64_t generation) {
+  // Only enabled when a new listen transport is created: never report a partial
+  // queue as completely tracked, or mix completions from different accounts.
+  if (!generation || generation != DiagnosticGeneration()) return;
+  diagnostics_.reset(new Diagnostics{});
+  diagnostics_->generation = generation;
+}
+
+const BufferedWriter::Diagnostics* BufferedWriter::GetDiagnostics() const {
+  // Ordinary users and write streams only take the null-pointer branch.
+  return diagnostics_ && diagnostics_->generation == DiagnosticGeneration()
+      ? diagnostics_.get() : nullptr;
+}
+
 std::optional<BufferedWrite> BufferedWriter::EnqueueWrite(
     grpc::ByteBuffer&& message, const grpc::WriteOptions& options) {
+  if (GetDiagnostics()) {
+    auto& d = *diagnostics_;
+    if (d.enqueued == d.completed) d.busy_at = DiagnosticNow();
+    ++d.enqueued;
+    // Exclude the write that will start immediately if the writer is idle.
+    d.max_queued = std::max(d.max_queued, queue_.size() + (has_active_write_ ? 1 : 0));
+  }
   queue_.push({std::move(message), options});
   return TryStartWrite();
 }
@@ -69,6 +92,10 @@ std::optional<BufferedWrite> BufferedWriter::TryStartWrite() {
     return std::nullopt;
   }
 
+  if (GetDiagnostics()) {
+    ++diagnostics_->started;
+    diagnostics_->active_at = DiagnosticNow();
+  }
   has_active_write_ = true;
   BufferedWrite message = std::move(queue_.front());
   queue_.pop();
@@ -76,6 +103,16 @@ std::optional<BufferedWrite> BufferedWriter::TryStartWrite() {
 }
 
 std::optional<BufferedWrite> BufferedWriter::DequeueNextWrite() {
+  if (GetDiagnostics()) {
+    auto& d = *diagnostics_;
+    const double now = DiagnosticNow();
+    ++d.completed;
+    d.last_completed_at = now;
+    d.last_write_ms = (now - d.active_at) * 1000;
+    d.max_write_ms = std::max(d.max_write_ms, d.last_write_ms);
+    d.active_at = 0;
+    if (queue_.empty()) d.busy_at = 0;
+  }
   has_active_write_ = false;
   return TryStartWrite();
 }

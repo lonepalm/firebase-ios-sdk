@@ -17,6 +17,7 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_GRPC_STREAM_H_
 #define FIRESTORE_CORE_SRC_REMOTE_GRPC_STREAM_H_
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -74,6 +75,24 @@ struct BufferedWrite {
  */
 class BufferedWriter {
  public:
+  // Retro-only aggregate state, allocated only for an opted-in listen stream.
+  // Completion timings include delivery onto the Firestore worker queue; they
+  // are NOT server acknowledgements or proof of bytes arriving at the server.
+  struct Diagnostics {
+    uint64_t generation = 0;
+    uint64_t enqueued = 0;
+    uint64_t started = 0;
+    uint64_t completed = 0;
+    size_t max_queued = 0;
+    double busy_at = 0;
+    double active_at = 0;
+    double last_completed_at = 0;
+    double last_write_ms = 0;
+    double max_write_ms = 0;
+  };
+  void EnableDiagnostics(uint64_t generation);
+  const Diagnostics* GetDiagnostics() const;
+
   // Returns the newly-created write operation if the given `write` became
   // active, null pointer otherwise.
   absl::optional<BufferedWrite> EnqueueWrite(grpc::ByteBuffer&& message,
@@ -90,6 +109,7 @@ class BufferedWriter {
  private:
   absl::optional<BufferedWrite> TryStartWrite();
 
+  std::unique_ptr<Diagnostics> diagnostics_;
   std::queue<BufferedWrite> queue_;
   bool has_active_write_ = false;
 };
@@ -182,6 +202,7 @@ class GrpcStream : public GrpcCall {
   }
 
  private:
+  friend class WatchStream;  // Reads opt-in counters on the same worker queue.
   void Read();
   void MaybeWrite(absl::optional<internal::BufferedWrite> maybe_write);
   bool TryLastWrite(grpc::ByteBuffer&& message);

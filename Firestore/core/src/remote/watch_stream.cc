@@ -63,6 +63,11 @@ struct WatchStream::Diagnostics {
   int suppressed_events = 0;
   int responses = 0;
   int pending_count = 0;
+  int consistent_snapshots = 0;
+  int responses_since_snapshot = 0;
+  double last_snapshot_at = 0;
+  // CURRENT does not itself release snapshots; a global read_time does.
+  bool awaiting_snapshot = false;
   int last_error = 0;
   bool target_tracking_complete = false;
   std::map<TargetId, Target> targets;
@@ -85,7 +90,7 @@ void WatchStream::ScheduleDiagnostic() {
   if (diagnostic_timer_) return;
   auto* d = GetDiagnostics();
   if (!d) return;
-  const bool pending = d->pending_count > 0;
+  const bool pending = d->pending_count > 0 || d->awaiting_snapshot;
   if (!pending && std::strcmp(d->phase, "start") != 0 &&
       std::strcmp(d->phase, "credentials_ready") != 0 &&
       std::strcmp(d->phase, "backoff") != 0) return;
@@ -115,6 +120,10 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
     ++d->attempt;
     d->responses = 0;
     d->last_response_at = 0;
+    d->consistent_snapshots = 0;
+    d->responses_since_snapshot = 0;
+    d->last_snapshot_at = 0;
+    d->awaiting_snapshot = false;
     d->targets.clear();
     d->pending_count = 0;
     d->target_tracking_complete = true;
@@ -123,7 +132,8 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
   if (std::strcmp(stage, "backoff_cancelled") == 0) d->backoff_at = 0;
   if (std::strcmp(stage, "close") == 0) d->last_error = error_code;
   if (std::strcmp(stage, "progress") != 0 && std::strcmp(stage, "first_response") != 0 &&
-      std::strcmp(stage, "targets_current") != 0) d->phase = stage;
+      std::strcmp(stage, "targets_current") != 0 &&
+      std::strcmp(stage, "consistent_snapshot") != 0) d->phase = stage;
 
   int pending = 0, unacknowledged = 0;
   double oldest = 0;
@@ -135,7 +145,13 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
   // Bounded lifecycle volume even during a rapid reconnect loop; progress is one event / 10 s.
   if (now - d->window_at >= 10) { d->window_at = now; d->window_events = 0; }
   if (d->window_events++ < 20) {
+    const auto* transport = grpc_stream_ ? grpc_stream_->buffered_writer_.GetDiagnostics() : nullptr;
+    // -1 means the transport predates this diagnostic session (or does not yet
+    // exist), not that it has an empty queue. No partial transport collection.
+    const internal::BufferedWriter::Diagnostics empty{};
+    const auto& t = transport ? *transport : empty;
     EmitDiagnostic(d->generation, "stream", stage, {
+      {"schema_version", 3},
       {"stream_id", static_cast<double>(d->stream_id)}, {"attempt", double(d->attempt)},
       {"error_code", double(error_code)}, {"last_close_error_code", double(d->last_error)},
       {"stream_open", IsOpen()}, {"stream_started", IsStarted()},
@@ -148,13 +164,29 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
       {"observed_targets", double(d->targets.size())}, {"pending_current_targets", double(pending)},
       {"unacknowledged_targets", double(unacknowledged)}, {"oldest_pending_target_ms", oldest * 1000},
       {"target_tracking_complete", d->target_tracking_complete},
+      {"consistent_snapshot_count", double(d->consistent_snapshots)},
+      {"responses_since_consistent_snapshot", double(d->responses_since_snapshot)},
+      {"last_consistent_snapshot_age_ms", d->last_snapshot_at ? (now - d->last_snapshot_at) * 1000 : -1},
+      {"awaiting_consistent_snapshot", d->awaiting_snapshot},
+      {"grpc_tracking_complete", transport != nullptr},
+      {"grpc_writes_enqueued", transport ? double(t.enqueued) : -1},
+      {"grpc_writes_started", transport ? double(t.started) : -1},
+      {"grpc_writes_completed", transport ? double(t.completed) : -1},
+      {"grpc_queued_writes", transport ? double(t.enqueued - t.started) : -1},
+      {"grpc_write_in_flight", transport ? double(t.started - t.completed) : -1},
+      {"grpc_write_age_ms", transport && t.active_at ? (now - t.active_at) * 1000 : -1},
+      {"grpc_busy_age_ms", transport && t.busy_at ? (now - t.busy_at) * 1000 : -1},
+      {"grpc_last_write_completed_age_ms", transport && t.last_completed_at ? (now - t.last_completed_at) * 1000 : -1},
+      {"grpc_last_write_ms", transport ? t.last_write_ms : -1},
+      {"grpc_max_write_ms", transport ? t.max_write_ms : -1},
+      {"grpc_max_queued_writes", transport ? double(t.max_queued) : -1},
       {"timer_lateness_ms", std::strcmp(stage, "progress") == 0 ? std::max(0.0, now - d->timer_due_at) * 1000 : 0},
       {"suppressed_events", double(d->suppressed_events)}
     });
     d->suppressed_events = 0;
   } else { ++d->suppressed_events; }
   if (std::strcmp(stage, "close") == 0 || std::strcmp(stage, "backoff_cancelled") == 0 ||
-      (IsOpen() && pending == 0)) diagnostic_timer_.Cancel();
+      (IsOpen() && pending == 0 && !d->awaiting_snapshot)) diagnostic_timer_.Cancel();
   if (std::strcmp(stage, "close") != 0 && std::strcmp(stage, "backoff_cancelled") != 0)
     ScheduleDiagnostic();
 }
@@ -186,6 +218,7 @@ void WatchStream::WatchQuery(const TargetData& query) {
     auto it = d->targets.find(query.target_id());
     if (it == d->targets.end() || it->second.current) ++d->pending_count;
     d->targets[query.target_id()] = {DiagnosticNow(), false, false};
+    d->awaiting_snapshot = true;
     ScheduleDiagnostic();
   }
   auto request = watch_serializer_.EncodeWatchRequest(query);
@@ -202,7 +235,8 @@ void WatchStream::UnwatchTargetId(TargetId target_id) {
       if (!it->second.current) --d->pending_count;
       d->targets.erase(it);
     }
-    if (!d->pending_count) diagnostic_timer_.Cancel();
+    if (d->targets.empty()) d->awaiting_snapshot = false;
+    if (!d->pending_count && !d->awaiting_snapshot) diagnostic_timer_.Cancel();
   }
   auto request = watch_serializer_.EncodeUnwatchRequest(target_id);
 
@@ -214,8 +248,11 @@ std::unique_ptr<GrpcStream> WatchStream::CreateGrpcStream(
     GrpcConnection* grpc_connection,
     const AuthToken& auth_token,
     const std::string& app_check_token) {
-  return grpc_connection->CreateStream("/google.firestore.v1.Firestore/Listen",
-                                       auth_token, app_check_token, this);
+  auto stream = grpc_connection->CreateStream("/google.firestore.v1.Firestore/Listen",
+                                              auth_token, app_check_token, this);
+  const auto generation = DiagnosticGeneration();
+  if (generation) stream->buffered_writer_.EnableDiagnostics(generation);
+  return stream;
 }
 
 void WatchStream::TearDown(GrpcStream* grpc_stream) {
@@ -248,6 +285,11 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
     const double now = DiagnosticNow();
     ++d->responses;
     d->last_response_at = now;
+    ++d->responses_since_snapshot;
+    // Also detect established listeners receiving changes without a subsequent
+    // consistent snapshot. Payloads and document paths are never recorded.
+    if (watch_change->type() != WatchChange::Type::TargetChange)
+      d->awaiting_snapshot = true;
     bool became_current = false;
     if (watch_change->type() == WatchChange::Type::TargetChange) {
       const auto& change = static_cast<const WatchTargetChange&>(*watch_change);
@@ -255,9 +297,11 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
         switch (change.state()) {
           case WatchTargetChangeState::Added: target.acknowledged = true; break;
           case WatchTargetChangeState::Current:
+            d->awaiting_snapshot = true;
             if (!target.current) { --d->pending_count; became_current = true; }
             target.current = true; break;
           case WatchTargetChangeState::Reset:
+            d->awaiting_snapshot = true;
             if (target.current) ++d->pending_count;
             target.current = false; target.sent_at = now; break;
           default: break;
@@ -265,7 +309,7 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
       };
       if (change.target_ids().empty()) {
         if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
-          d->targets.clear(); d->pending_count = 0;
+          d->targets.clear(); d->pending_count = 0; d->awaiting_snapshot = false;
         } else {
           for (auto& entry : d->targets) update(entry.second);
         }
@@ -278,14 +322,27 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
           if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
             if (!it->second.current) --d->pending_count;
             d->targets.erase(it);
+            if (d->targets.empty()) d->awaiting_snapshot = false;
           }
           else update(it->second);
         }
       }
     }
+    // DecodeSnapshotVersion only returns a version for a global read_time,
+    // the protocol boundary RemoteStore uses to raise a consistent snapshot.
+    const bool snapshot = version != model::SnapshotVersion::None();
+    const bool finished_snapshot_wait = snapshot && d->awaiting_snapshot && d->pending_count == 0;
+    if (snapshot) {
+      ++d->consistent_snapshots;
+      d->last_snapshot_at = now;
+      d->responses_since_snapshot = 0;
+      d->awaiting_snapshot = false;
+    }
     if (d->responses == 1) RecordStreamDiagnostic("first_response");
     if (became_current && d->pending_count == 0)
       RecordStreamDiagnostic("targets_current");
+    if (snapshot && (d->consistent_snapshots == 1 || finished_snapshot_wait))
+      RecordStreamDiagnostic("consistent_snapshot");
     ScheduleDiagnostic();
   }
   callback_->OnWatchStreamChange(*watch_change, version);
