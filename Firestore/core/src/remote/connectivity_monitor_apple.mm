@@ -259,8 +259,24 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
   const bool record = (generation & 1) && generation == diagnostic_generation.load();
   const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
   const bool was_in_background = in_background_;
-  const double bg_duration =
-      was_in_background ? std::max(0.0, foregrounded_at - background_entered_at_) : 0.0;
+  const auto previous_status = current_status();
+
+  if (!was_in_background) {
+    // Preserve any active foreground interface-switch debounce timer when there
+    // is no recorded background interval to reconcile.
+    if (record) {
+      NSString* action = !previous_status.has_value()
+                             ? @"skip_unknown"
+                             : (previous_status.value() == NetworkStatus::Unavailable
+                                    ? @"skip_unavailable"
+                                    : @"skip_not_backgrounded");
+      RecordDiagnostic(generation, observed_at, processed_at, true, previous_status,
+                       false, action);
+    }
+    return;
+  }
+
+  const double bg_duration = std::max(0.0, foregrounded_at - background_entered_at_);
   const bool path_changed = path_changed_in_background_;
   const auto deferred_status = pending_path_status_;
 
@@ -270,7 +286,6 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
   pending_path_status_.reset();
   path_debounce_timer_.Cancel();
 
-  const auto previous_status = current_status();
   const auto effective_status = deferred_status.has_value() ? deferred_status : previous_status;
 
   bool notify = false;
@@ -282,13 +297,12 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
       MaybeInvokeCallbacks(NetworkStatus::Unavailable);
     }
     action = @"skip_unavailable";
-  } else if (was_in_background &&
-             (bg_duration >= kShortBackgroundRestartThresholdSeconds || path_changed)) {
+  } else if (bg_duration >= kShortBackgroundRestartThresholdSeconds || path_changed) {
     InvokeCallbacks(effective_status.value());
     notify = true;
     action = @"notify";
   } else {
-    action = was_in_background ? @"skip_short_background" : @"skip_not_backgrounded";
+    action = @"skip_short_background";
   }
 
   if (record) {
