@@ -17,8 +17,10 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_REMOTE_STORE_H_
 #define FIRESTORE_CORE_SRC_REMOTE_REMOTE_STORE_H_
 
+#include <deque>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Firestore/core/src/api/pipeline.h"
@@ -226,6 +228,11 @@ class RemoteStore : public TargetMetadataProvider,
 
   void SendWatchRequest(const local::TargetData& target_data);
   void SendUnwatchRequest(model::TargetId target_id);
+  void EnqueueWatchTarget(
+      model::TargetId target_id,
+      bool high_priority,
+      absl::optional<local::QueryPurpose> purpose_override = absl::nullopt);
+  void DrainWatchTargetQueue();
 
   /**
    * Takes a batch of changes from the `Datastore`, repackages them as a
@@ -298,6 +305,22 @@ class RemoteStore : public TargetMetadataProvider,
   std::shared_ptr<WatchStream> watch_stream_;
   std::shared_ptr<WriteStream> write_stream_;
   std::unique_ptr<WatchChangeAggregator> watch_change_aggregator_;
+
+  // Retro-only watch target pacing state (confined to the Firestore worker
+  // queue; reset whenever the watch stream is torn down except listen order).
+  uint64_t next_watch_listen_order_ = 0;
+  std::unordered_map<model::TargetId, uint64_t> watch_listen_order_;
+  std::deque<model::TargetId> high_priority_watch_targets_;
+  std::deque<model::TargetId> reconnect_watch_targets_;
+  std::unordered_set<model::TargetId> queued_watch_targets_;
+  std::unordered_set<model::TargetId> sent_watch_targets_;
+  std::unordered_set<model::TargetId> in_flight_watch_targets_;
+  std::unordered_set<model::TargetId> in_flight_high_priority_targets_;
+  std::unordered_set<model::TargetId> in_flight_reconnect_targets_;
+  std::unordered_set<model::TargetId> acknowledged_watch_targets_;
+  std::unordered_map<model::TargetId, int> pending_unwatch_counts_;
+  std::unordered_map<model::TargetId, local::QueryPurpose>
+      watch_purpose_overrides_;
 
   /**
    * A list of up to `kMaxPendingWrites` writes that we have fetched from the
