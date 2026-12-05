@@ -186,6 +186,37 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
 
+- (void)testForegroundNotificationWithoutBackgroundSkipsCallback {
+  auto worker_queue = MakeWorkerQueue("test_foreground_without_bg_skips");
+  auto monitor = MakeMonitorAndWaitForInitialStatus(worker_queue);
+  if (!monitor) {
+    XCTFail(@"NWPathMonitor did not deliver initial status within timeout. "
+            @"This is typically caused by an unstable network in the test "
+            @"environment. Retry the test.");
+    return;
+  }
+
+  if (GetStatusOnQueue(monitor, worker_queue).value() == NetworkStatus::Unavailable) {
+    DestroyOnQueue(monitor, worker_queue);
+    XCTSkip(@"Skipping: simulator reports Unavailable; "
+            @"foreground handler short-circuits in this state");
+    return;
+  }
+
+  std::atomic<bool> callback_invoked{false};
+  worker_queue->EnqueueBlocking([&]() {
+    monitor->AddCallback([&](NetworkStatus /*status*/) { callback_invoked.store(true); });
+  });
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationWillEnterForegroundNotification
+                    object:nil];
+  worker_queue->EnqueueBlocking([]() {});
+  XCTAssertFalse(callback_invoked.load());
+
+  DestroyOnQueue(monitor, worker_queue);
+}
+
 - (void)testForegroundNotificationInvokesCallback {
   auto worker_queue = MakeWorkerQueue("test_foreground_invokes");
   auto monitor = MakeMonitorAndWaitForInitialStatus(worker_queue);
@@ -216,6 +247,11 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
       }
     });
   });
+
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:UIApplicationDidEnterBackgroundNotification
+                    object:nil];
+  worker_queue->EnqueueBlocking([&]() { monitor->RewindBackgroundEntryForTesting(20.0); });
 
   [[NSNotificationCenter defaultCenter]
       postNotificationName:UIApplicationWillEnterForegroundNotification

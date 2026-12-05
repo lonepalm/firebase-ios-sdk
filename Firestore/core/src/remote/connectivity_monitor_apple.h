@@ -84,6 +84,16 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
     return current_status();
   }
 
+  // Test-only: rewind background entry timestamp to simulate a long background
+  // without sleeping. Must be called on the AsyncQueue.
+  void RewindBackgroundEntryForTesting(double seconds) {
+    HARD_ASSERT(this->queue()->IsCurrentQueue(),
+                "RewindBackgroundEntryForTesting must be called on the AsyncQueue.");
+    if (in_background_) {
+      background_entered_at_ -= seconds;
+    }
+  }
+
  private:
   // Liveness token used by handler blocks to detect destruction.
   // Held via std::shared_ptr; handlers capture std::weak_ptr<State>.
