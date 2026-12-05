@@ -327,7 +327,16 @@ void RemoteStore::EnqueueWatchTarget(
   if (sent_watch_targets_.count(target_id) == 0 &&
       queued_watch_targets_.insert(target_id).second) {
     if (high_priority) {
-      high_priority_watch_targets_.push_back(target_id);
+      auto found = listen_targets_.find(target_id);
+      const bool is_document =
+          found != listen_targets_.end() &&
+          !found->second.target_or_pipeline().IsPipeline() &&
+          found->second.target_or_pipeline().target().IsDocumentQuery();
+      if (is_document) {
+        document_watch_targets_.push_back(target_id);
+      } else {
+        high_priority_watch_targets_.push_back(target_id);
+      }
     } else {
       reconnect_watch_targets_.push_back(target_id);
     }
@@ -409,11 +418,13 @@ void RemoteStore::DrainWatchTargetQueue() {
 
   bool dispatched_unwatch = false;
   while (in_flight_watch_targets_.size() < max_total) {
+    prune_stale(document_watch_targets_);
     prune_stale(high_priority_watch_targets_);
     prune_stale(reconnect_watch_targets_);
     prune_stale_unwatches();
 
-    const bool has_high = !high_priority_watch_targets_.empty();
+    const bool has_doc = !document_watch_targets_.empty();
+    const bool has_high = has_doc || !high_priority_watch_targets_.empty();
     const bool has_reconnect = !reconnect_watch_targets_.empty();
     const bool has_unwatch = !unwatch_watch_targets_.empty();
     const bool has_background = has_reconnect || has_unwatch;
@@ -433,7 +444,11 @@ void RemoteStore::DrainWatchTargetQueue() {
     }
 
     if (can_dispatch_high) {
-      dispatch_one(high_priority_watch_targets_, /*high_priority=*/true);
+      if (has_doc) {
+        dispatch_one(document_watch_targets_, /*high_priority=*/true);
+      } else {
+        dispatch_one(high_priority_watch_targets_, /*high_priority=*/true);
+      }
     } else if (has_reconnect && has_unwatch) {
       const bool run_unwatch = prefer_unwatch_next_;
       prefer_unwatch_next_ = !prefer_unwatch_next_;
@@ -475,6 +490,7 @@ void RemoteStore::StartWatchStream() {
 
 void RemoteStore::CleanUpWatchStreamState() {
   watch_change_aggregator_.reset();
+  document_watch_targets_.clear();
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
   unwatch_watch_targets_.clear();
@@ -495,6 +511,7 @@ void RemoteStore::CleanUpWatchStreamState() {
 }
 
 void RemoteStore::OnWatchStreamOpen() {
+  document_watch_targets_.clear();
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
   unwatch_watch_targets_.clear();
@@ -652,7 +669,16 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             if (deferred_reattach_targets_.erase(target_id) > 0 &&
                 listen_targets_.count(target_id) > 0 &&
                 queued_watch_targets_.insert(target_id).second) {
-              high_priority_watch_targets_.push_back(target_id);
+              auto found = listen_targets_.find(target_id);
+              const bool is_document =
+                  found != listen_targets_.end() &&
+                  !found->second.target_or_pipeline().IsPipeline() &&
+                  found->second.target_or_pipeline().target().IsDocumentQuery();
+              if (is_document) {
+                document_watch_targets_.push_back(target_id);
+              } else {
+                high_priority_watch_targets_.push_back(target_id);
+              }
               release_watch_slots = true;
             }
           }
