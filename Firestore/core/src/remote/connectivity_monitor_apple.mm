@@ -303,6 +303,29 @@ bool SetCurrentListenOneShot(bool value) {
   return previous;
 }
 
+std::atomic<size_t> max_reconnect_in_flight_watch_targets{500};
+std::atomic<size_t> max_foreground_in_flight_watch_targets{500};
+
+void SetWatchTargetPacingLimits(size_t max_reconnect_in_flight,
+                                size_t max_foreground_in_flight) {
+  constexpr size_t kMinLimit = 1;
+  constexpr size_t kMaxLimit = 100000;
+  max_reconnect_in_flight_watch_targets.store(
+      std::min(kMaxLimit, std::max(kMinLimit, max_reconnect_in_flight)),
+      std::memory_order_release);
+  max_foreground_in_flight_watch_targets.store(
+      std::min(kMaxLimit, std::max(kMinLimit, max_foreground_in_flight)),
+      std::memory_order_release);
+}
+
+size_t MaxReconnectInFlightWatchTargets() {
+  return max_reconnect_in_flight_watch_targets.load(std::memory_order_acquire);
+}
+
+size_t MaxForegroundInFlightWatchTargets() {
+  return max_foreground_in_flight_watch_targets.load(std::memory_order_acquire);
+}
+
 void ConnectivityMonitorApple::RecordDiagnostic(
     uint64_t generation, double observed_at, double processed_at, bool foreground,
     absl::optional<NetworkStatus> previous_status, bool callbacks_invoked,

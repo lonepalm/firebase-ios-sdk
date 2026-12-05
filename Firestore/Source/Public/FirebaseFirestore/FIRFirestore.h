@@ -339,6 +339,14 @@ NS_SWIFT_NAME(Firestore)
 + (NSDictionary<NSString *, NSArray<NSString *> *> *)retro_activeListenerPaths
     NS_SWIFT_NAME(retro_activeListenerPaths());
 
+/**
+ * Retro-only watch-target pacing limits (in-flight reconnect/unwatch slots and express foreground
+ * listen slots; defaults to 500 + 500 = 1000 total). Values are clamped to >= 1.
+ */
++ (void)retro_setWatchTargetPacingWithMaxReconnect:(NSInteger)maxReconnect
+                                     maxForeground:(NSInteger)maxForeground
+    NS_SWIFT_NAME(retro_setWatchTargetPacing(maxReconnect:maxForeground:));
+
 #pragma mark - Network
 
 /**

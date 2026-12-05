@@ -62,15 +62,6 @@ using util::Status;
  */
 constexpr int kMaxPendingWrites = 10;
 
-// Pace watch addTarget bursts to match Firestore's 50-target server batching
-// and avoid RESOURCE_EXHAUSTED / HTTP/2 send-window stalls, while reserving
-// 25 express slots for newly opened foreground listens (75 total in-flight)
-// without allowing live bursts to starve reconnect recovery.
-constexpr size_t kMaxReconnectInFlightWatchTargets = 50;
-constexpr size_t kMaxTotalInFlightWatchTargets = 75;
-constexpr size_t kMaxHighPriorityInFlightWhenReconnecting =
-    kMaxTotalInFlightWatchTargets - kMaxReconnectInFlightWatchTargets;
-
 namespace {
 
 std::string TargetTrackingPath(const core::TargetOrPipeline& target_or_pipeline,
@@ -412,8 +403,12 @@ void RemoteStore::DrainWatchTargetQueue() {
     SendUnwatchRequest(target_id);
   };
 
+  const size_t max_reconnect = MaxReconnectInFlightWatchTargets();
+  const size_t max_foreground = MaxForegroundInFlightWatchTargets();
+  const size_t max_total = max_reconnect + max_foreground;
+
   bool dispatched_unwatch = false;
-  while (in_flight_watch_targets_.size() < kMaxTotalInFlightWatchTargets) {
+  while (in_flight_watch_targets_.size() < max_total) {
     prune_stale(high_priority_watch_targets_);
     prune_stale(reconnect_watch_targets_);
     prune_stale_unwatches();
@@ -426,14 +421,12 @@ void RemoteStore::DrainWatchTargetQueue() {
       break;
     }
 
-    const size_t high_limit = has_background
-                                  ? kMaxHighPriorityInFlightWhenReconnecting
-                                  : kMaxTotalInFlightWatchTargets;
+    const size_t high_limit = has_background ? max_foreground : max_total;
     const bool can_dispatch_high =
         has_high && in_flight_high_priority_targets_.size() < high_limit;
     const bool can_dispatch_background =
         has_background &&
-        in_flight_reconnect_targets_.size() < kMaxReconnectInFlightWatchTargets;
+        in_flight_reconnect_targets_.size() < max_reconnect;
 
     if (!can_dispatch_high && !can_dispatch_background) {
       break;

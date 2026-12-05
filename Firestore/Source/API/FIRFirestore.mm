@@ -450,6 +450,13 @@ NS_ASSUME_NONNULL_BEGIN
   return firebase::firestore::remote::ActiveListenerPaths();
 }
 
++ (void)retro_setWatchTargetPacingWithMaxReconnect:(NSInteger)maxReconnect
+                                     maxForeground:(NSInteger)maxForeground {
+  const size_t reconnect = maxReconnect > 0 ? static_cast<size_t>(maxReconnect) : 1;
+  const size_t foreground = maxForeground > 0 ? static_cast<size_t>(maxForeground) : 1;
+  firebase::firestore::remote::SetWatchTargetPacingLimits(reconnect, foreground);
+}
+
 - (void)useEmulatorWithHost:(NSString *)host port:(NSInteger)port {
   if (!host.length) {
     ThrowInvalidArgument("Host cannot be nil or empty.");

@@ -2,6 +2,7 @@
 // Paths are only delivered to in-process app callbacks, never sent off-device.
 #ifndef FIRESTORE_CORE_SRC_REMOTE_RETRO_DIAGNOSTICS_H_
 #define FIRESTORE_CORE_SRC_REMOTE_RETRO_DIAGNOSTICS_H_
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -40,6 +41,10 @@ void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
                             double ready_at);
 bool IsCurrentListenOneShot();
 bool SetCurrentListenOneShot(bool value);
+void SetWatchTargetPacingLimits(size_t max_reconnect_in_flight,
+                                size_t max_foreground_in_flight);
+size_t MaxReconnectInFlightWatchTargets();
+size_t MaxForegroundInFlightWatchTargets();
 #else
 inline uint64_t DiagnosticGeneration() { return 0; }
 inline uint64_t ListenerDiagnosticGeneration() { return 0; }
@@ -61,6 +66,9 @@ inline void EmitListenerDiagnostic(uint64_t, uint64_t, const char*, const char*,
                                    double) {}
 inline bool IsCurrentListenOneShot() { return false; }
 inline bool SetCurrentListenOneShot(bool) { return false; }
+inline void SetWatchTargetPacingLimits(size_t, size_t) {}
+inline size_t MaxReconnectInFlightWatchTargets() { return 500; }
+inline size_t MaxForegroundInFlightWatchTargets() { return 500; }
 #endif
 // Restores the outer callback's context if client code invokes another listener synchronously.
 class ScopedSnapshotDeliveryDiagnostic {
