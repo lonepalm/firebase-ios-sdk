@@ -322,6 +322,9 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_set<model::TargetId> deferred_reattach_targets_;
   std::unordered_map<model::TargetId, local::QueryPurpose>
       watch_purpose_overrides_;
+  std::unordered_map<model::TargetId, bool> watch_target_is_cold_;
+  std::unordered_map<model::TargetId, bool> watch_target_received_doc_;
+  std::unordered_set<model::TargetId> watch_targets_awaiting_current_;
 
   /**
    * A list of up to `kMaxPendingWrites` writes that we have fetched from the

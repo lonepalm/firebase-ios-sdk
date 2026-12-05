@@ -35,6 +35,7 @@
 #include "Firestore/core/src/remote/grpc_nanopb.h"
 #include "Firestore/core/src/remote/grpc_streaming_reader.h"
 #include "Firestore/core/src/remote/grpc_unary_call.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/async_queue.h"
 #include "Firestore/core/src/util/executor.h"
 #include "Firestore/core/src/util/hard_assert.h"
@@ -240,12 +241,22 @@ void Datastore::LookupDocumentsWithCredentials(
 
   // TODO(c++14): lambda captures using move.
   auto responses_callback =
-      [this, user_callback](const std::vector<grpc::ByteBuffer>& result) {
-        user_callback(datastore_serializer_.MergeLookupResponses(result));
+      [this, keys, user_callback](const std::vector<grpc::ByteBuffer>& result) {
+        auto merged = datastore_serializer_.MergeLookupResponses(result);
+        if (merged.ok() && ReadTrackingEnabled()) {
+          for (const auto& key : keys) {
+            std::string path = key.ToString();
+            EmitReadEvent("oneshot_target_sent", path, 1, /*is_document=*/true,
+                          /*has_resume_token=*/false);
+            EmitReadEvent("oneshot_doc", path, 1, /*is_document=*/true,
+                          /*has_resume_token=*/false);
+          }
+        }
+        user_callback(std::move(merged));
       };
 
-  auto close_callback = [this, user_callback, call](const util::Status& status,
-                                                    bool callback_fired) {
+  auto close_callback = [this, keys, user_callback, call](
+                            const util::Status& status, bool callback_fired) {
     // Trigger user_callback with an error status
     if (!callback_fired) {
       user_callback(status);
@@ -253,6 +264,12 @@ void Datastore::LookupDocumentsWithCredentials(
     if (!status.ok()) {
       LogGrpcCallFinished("BatchGetDocuments", call, status);
       HandleCallStatus(status);
+      if (ErrorTrackingEnabled()) {
+        std::string path = keys.empty() ? "" : keys.front().ToString();
+        EmitFirestoreError("document", "BatchGetDocuments", path,
+                           static_cast<int32_t>(status.code()),
+                           status.error_message());
+      }
     }
     RemoveGrpcCall(call);
   };
@@ -298,15 +315,48 @@ void Datastore::RunAggregateQueryWithCredentials(
   GrpcUnaryCall* call = call_owning.get();
   active_calls_.push_back(std::move(call_owning));
 
-  call->Start([this, call, callback, aliasMap = std::move(aliasMap)](
+  std::string query_path = query.collection_group()
+                               ? ("/[collection-group]/" + *query.collection_group())
+                               : query.path().CanonicalString();
+
+  call->Start([this, call, callback, query_path = std::move(query_path),
+               aliasMap = std::move(aliasMap)](
                   const StatusOr<grpc::ByteBuffer>& result) {
     LogGrpcCallFinished("RunAggregationQuery", call, result.status());
     HandleCallStatus(result.status());
 
     if (result.ok()) {
-      callback(datastore_serializer_.DecodeAggregateQueryResponse(
-          result.ValueOrDie(), aliasMap));
+      auto decoded = datastore_serializer_.DecodeAggregateQueryResponse(
+          result.ValueOrDie(), aliasMap);
+      if (decoded.ok() && ReadTrackingEnabled()) {
+        int64_t max_count = 0;
+        google_firestore_v1_Value obj = decoded.ValueOrDie().Get();
+        if (obj.which_value_type == google_firestore_v1_Value_map_value_tag) {
+          const auto& map = obj.map_value;
+          for (pb_size_t i = 0; i < map.fields_count; ++i) {
+            const auto& val = map.fields[i].value;
+            if (val.which_value_type ==
+                google_firestore_v1_Value_integer_value_tag) {
+              if (val.integer_value > max_count) {
+                max_count = val.integer_value;
+              }
+            }
+          }
+        }
+        int32_t billed_reads =
+            max_count > 0 ? static_cast<int32_t>((max_count + 999) / 1000) : 1;
+        EmitReadEvent("oneshot_target_sent", query_path, 1,
+                      /*is_document=*/false, /*has_resume_token=*/false);
+        EmitReadEvent("aggregate", query_path, billed_reads,
+                      /*is_document=*/false, /*has_resume_token=*/false);
+      }
+      callback(std::move(decoded));
     } else {
+      if (ErrorTrackingEnabled()) {
+        EmitFirestoreError("query", "RunAggregationQuery", query_path,
+                           static_cast<int32_t>(result.status().code()),
+                           result.status().error_message());
+      }
       callback(result.status());
     }
 

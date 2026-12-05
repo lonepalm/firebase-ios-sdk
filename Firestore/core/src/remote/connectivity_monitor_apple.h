@@ -35,6 +35,10 @@ namespace remote {
 
 // Retro-only, opt-in diagnostics. The handler is installed and invoked on the main queue.
 void SetConnectivityDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id>*));
+void SetReadEventHandler(void (^handler)(NSDictionary<NSString*, id>*));
+void SetErrorEventHandler(void (^handler)(NSDictionary<NSString*, id>*));
+void SetListenerDiagnosticHandler(void (^handler)(NSDictionary<NSString*, id>*));
+NSDictionary<NSString*, NSArray<NSString*>*>* ActiveListenerPaths();
 
 // IMPORTANT: ConnectivityMonitorApple must be both constructed AND
 // destructed on the AsyncQueue passed to the constructor (enforced by

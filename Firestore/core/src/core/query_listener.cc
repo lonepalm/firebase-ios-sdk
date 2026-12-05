@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "Firestore/core/src/model/document_set.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/hard_assert.h"
 #include "Firestore/core/src/util/status.h"
 #include "absl/types/optional.h"
@@ -31,6 +32,24 @@ namespace core {
 using model::OnlineState;
 using model::TargetId;
 using util::Status;
+
+namespace {
+
+std::string QueryTrackingPath(const QueryOrPipeline& query_or_pipeline,
+                              bool* is_document_out) {
+  if (query_or_pipeline.IsPipeline()) {
+    if (is_document_out) *is_document_out = false;
+    return "__pipeline__";
+  }
+  const Query& query = query_or_pipeline.query();
+  if (is_document_out) *is_document_out = query.IsDocumentQuery();
+  if (query.collection_group()) {
+    return "/[collection-group]/" + *query.collection_group();
+  }
+  return query.path().CanonicalString();
+}
+
+}  // namespace
 
 std::shared_ptr<QueryListener> QueryListener::Create(
     QueryOrPipeline query,
@@ -73,6 +92,65 @@ QueryListener::QueryListener(QueryOrPipeline query,
   }
 }
 
+QueryListener::~QueryListener() {
+  UnregisterTracking();
+}
+
+void QueryListener::RegisterTracking() {
+  if (registered_active_ || diagnostic_listener_id_ != 0 ||
+      !listens_to_remote_store() || options_.wait_for_sync_when_online()) {
+    return;
+  }
+  const bool track_active = remote::ReadTrackingEnabled();
+  const uint64_t generation = remote::ListenerDiagnosticGeneration();
+  if (!track_active && !generation) {
+    return;
+  }
+  bool is_document = false;
+  std::string path = QueryTrackingPath(query_, &is_document);
+  if (track_active) {
+    registered_active_ = true;
+    remote::RegisterActiveListener(this, is_document, path);
+  }
+  if (generation) {
+    diagnostic_generation_ = generation;
+    diagnostic_listener_id_ = remote::NextDiagnosticID();
+    remote::EmitListenerDiagnostic(generation, diagnostic_listener_id_, "added",
+                                   is_document ? "document" : "query", path,
+                                   false, false, 0, 0);
+  }
+}
+
+void QueryListener::UnregisterTracking() {
+  if (registered_active_) {
+    registered_active_ = false;
+    remote::UnregisterActiveListener(this);
+  }
+  if (diagnostic_listener_id_ != 0) {
+    const uint64_t generation = diagnostic_generation_;
+    const uint64_t listener_id = diagnostic_listener_id_;
+    diagnostic_listener_id_ = 0;
+    diagnostic_generation_ = 0;
+    remote::EmitListenerDiagnostic(generation, listener_id, "removed", "", "",
+                                   false, false, 0, 0);
+  }
+}
+
+void QueryListener::EmitDiagnosticSnapshot(const ViewSnapshot& snapshot) {
+  if (diagnostic_listener_id_ == 0 ||
+      diagnostic_generation_ != remote::ListenerDiagnosticGeneration()) {
+    return;
+  }
+  bool is_document = false;
+  std::string path = QueryTrackingPath(query_, &is_document);
+  remote::EmitListenerDiagnostic(
+      diagnostic_generation_, diagnostic_listener_id_, "snapshot",
+      is_document ? "document" : "query", path, snapshot.from_cache(),
+      snapshot.has_pending_writes(),
+      static_cast<int32_t>(snapshot.documents().size()),
+      remote::DiagnosticNow());
+}
+
 bool QueryListener::OnViewSnapshot(ViewSnapshot snapshot) {
   HARD_ASSERT(
       !snapshot.document_changes().empty() || snapshot.sync_state_changed(),
@@ -104,8 +182,13 @@ bool QueryListener::OnViewSnapshot(ViewSnapshot snapshot) {
       raised_event = true;
     }
   } else if (ShouldRaiseEvent(snapshot)) {
+    EmitDiagnosticSnapshot(snapshot);
     listener_->OnEvent(snapshot);
     raised_event = true;
+  } else if (snapshot.sync_state_changed()) {
+    // Emit cache <-> server metadata transitions for admin diagnostics even
+    // when includeMetadataChanges is false and the app callback is skipped.
+    EmitDiagnosticSnapshot(snapshot);
   }
 
   snapshot_ = std::move(snapshot);
@@ -113,6 +196,16 @@ bool QueryListener::OnViewSnapshot(ViewSnapshot snapshot) {
 }
 
 void QueryListener::OnError(Status error) {
+  if (remote::ErrorTrackingEnabled()) {
+    bool is_document = false;
+    std::string path = QueryTrackingPath(query_, &is_document);
+    const char* operation = options_.wait_for_sync_when_online()
+                                ? (is_document ? "getDocument" : "getDocuments")
+                                : "addSnapshotListener";
+    remote::EmitFirestoreError(is_document ? "document" : "query", operation,
+                               path, static_cast<int32_t>(error.code()),
+                               error.error_message());
+  }
   listener_->OnEvent(std::move(error));
 }
 
@@ -194,6 +287,7 @@ void QueryListener::RaiseInitialEvent(const ViewSnapshot& snapshot) {
       snapshot.mutated_keys(), snapshot.from_cache(),
       snapshot.excludes_metadata_changes(), snapshot.has_cached_results());
   raised_initial_event_ = true;
+  EmitDiagnosticSnapshot(modified_snapshot);
   listener_->OnEvent(std::move(modified_snapshot));
 }
 

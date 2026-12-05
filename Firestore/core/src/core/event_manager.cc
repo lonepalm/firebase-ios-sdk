@@ -20,6 +20,7 @@
 
 #include "Firestore/core/src/core/query_listener.h"
 #include "Firestore/core/src/core/sync_engine.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/hard_assert.h"
 #include "absl/algorithm/container.h"
 
@@ -59,6 +60,7 @@ model::TargetId EventManager::AddQueryListener(
     listener_action = ListenerSetupAction::RequireWatchConnectionOnly;
   }
 
+  listener->RegisterTracking();
   query_info.listeners.push_back(listener);
 
   bool raised_event = listener->OnOnlineStateChanged(online_state_);
@@ -73,26 +75,39 @@ model::TargetId EventManager::AddQueryListener(
     }
   }
 
-  switch (listener_action) {
-    case ListenerSetupAction::InitializeLocalListenAndRequireWatchConnection:
-      query_info.target_id = query_event_source_->Listen(
-          query_or_pipeline, /** should_listen_to_remote= */ true);
-      break;
-    case ListenerSetupAction::InitializeLocalListenOnly:
-      query_info.target_id = query_event_source_->Listen(
-          query_or_pipeline, /** should_listen_to_remote= */ false);
-      break;
-    case ListenerSetupAction::RequireWatchConnectionOnly:
-      query_event_source_->ListenToRemoteStore(query_or_pipeline);
-      break;
-    default:
-      break;
+  {
+    const bool track_one_shot =
+        remote::ReadTrackingEnabled() &&
+        listener->listen_options().wait_for_sync_when_online();
+    remote::ScopedOneShotListen one_shot_scope(track_one_shot);
+    switch (listener_action) {
+      case ListenerSetupAction::InitializeLocalListenAndRequireWatchConnection:
+        query_info.target_id = query_event_source_->Listen(
+            query_or_pipeline, /** should_listen_to_remote= */ true);
+        break;
+      case ListenerSetupAction::InitializeLocalListenOnly:
+        query_info.target_id = query_event_source_->Listen(
+            query_or_pipeline, /** should_listen_to_remote= */ false);
+        break;
+      case ListenerSetupAction::RequireWatchConnectionOnly:
+        query_event_source_->ListenToRemoteStore(query_or_pipeline);
+        break;
+      default:
+        break;
+    }
+  }
+  if (!first_listen && remote::ReadTrackingEnabled() &&
+      listener->listens_to_remote_store() &&
+      !listener->listen_options().wait_for_sync_when_online() &&
+      query_info.target_id != 0) {
+    remote::MarkTargetOneShot(query_info.target_id, false);
   }
   return query_info.target_id;
 }
 
 void EventManager::RemoveQueryListener(
     std::shared_ptr<core::QueryListener> listener) {
+  listener->UnregisterTracking();
   const auto& query_or_pipeline = listener->query();
   ListenerRemovalAction listener_action =
       ListenerRemovalAction::NoRemovalActionRequired;
