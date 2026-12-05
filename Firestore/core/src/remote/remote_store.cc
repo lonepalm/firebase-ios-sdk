@@ -177,6 +177,9 @@ void RemoteStore::Listen(TargetData target_data) {
     // The listen will be sent in `OnWatchStreamOpen`
     StartWatchStream();
   } else if (watch_stream_->IsOpen()) {
+    // Cancel any armed idle-shutdown timer immediately, even if this target
+    // must wait behind the pacing budget before WatchQuery() is written.
+    watch_stream_->CancelIdleCheck();
     EnqueueWatchTarget(target_key, /*high_priority=*/true);
   }
 }
@@ -188,6 +191,7 @@ void RemoteStore::StopListening(TargetId target_id) {
 
   watch_listen_order_.erase(target_id);
   queued_watch_targets_.erase(target_id);
+  deferred_reattach_targets_.erase(target_id);
   watch_purpose_overrides_.erase(target_id);
   const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
   acknowledged_watch_targets_.erase(target_id);
@@ -250,6 +254,13 @@ void RemoteStore::EnqueueWatchTarget(
     absl::optional<QueryPurpose> purpose_override) {
   if (purpose_override.has_value()) {
     watch_purpose_overrides_[target_id] = *purpose_override;
+  }
+  // Hold a replacement add until any outstanding unwatch for this target ID is
+  // acknowledged so rapid detach/reattach cycles on the same persisted ID
+  // cannot bypass the pacing budget.
+  if (pending_unwatch_counts_.count(target_id) > 0) {
+    deferred_reattach_targets_.insert(target_id);
+    return;
   }
   if (sent_watch_targets_.count(target_id) == 0 &&
       queued_watch_targets_.insert(target_id).second) {
@@ -367,6 +378,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   in_flight_reconnect_targets_.clear();
   acknowledged_watch_targets_.clear();
   pending_unwatch_counts_.clear();
+  deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
 }
 
@@ -380,6 +392,7 @@ void RemoteStore::OnWatchStreamOpen() {
   in_flight_reconnect_targets_.clear();
   acknowledged_watch_targets_.clear();
   pending_unwatch_counts_.clear();
+  deferred_reattach_targets_.clear();
   watch_purpose_overrides_.clear();
 
   // Restore existing watches most-recently-attached first through the paced
@@ -475,6 +488,12 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
           if (pending_unwatch_counts_.count(target_id) == 0 &&
               sent_watch_targets_.count(target_id) == 0) {
             release_if_complete(target_id);
+            if (deferred_reattach_targets_.erase(target_id) > 0 &&
+                listen_targets_.count(target_id) > 0 &&
+                queued_watch_targets_.insert(target_id).second) {
+              high_priority_watch_targets_.push_back(target_id);
+              release_watch_slots = true;
+            }
           }
         }
       } else if (watch_target_change.state() ==
@@ -594,6 +613,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
     // OnWatchStreamChange returns early on errored Removed responses.
     watch_listen_order_.erase(target_id);
     queued_watch_targets_.erase(target_id);
+    deferred_reattach_targets_.erase(target_id);
     watch_purpose_overrides_.erase(target_id);
     sent_watch_targets_.erase(target_id);
     acknowledged_watch_targets_.erase(target_id);

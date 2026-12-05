@@ -319,6 +319,7 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_set<model::TargetId> in_flight_reconnect_targets_;
   std::unordered_set<model::TargetId> acknowledged_watch_targets_;
   std::unordered_map<model::TargetId, int> pending_unwatch_counts_;
+  std::unordered_set<model::TargetId> deferred_reattach_targets_;
   std::unordered_map<model::TargetId, local::QueryPurpose>
       watch_purpose_overrides_;
 
