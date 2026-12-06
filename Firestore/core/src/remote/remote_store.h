@@ -234,6 +234,17 @@ class RemoteStore : public TargetMetadataProvider,
       model::TargetId target_id,
       bool high_priority,
       absl::optional<local::QueryPurpose> purpose_override = absl::nullopt);
+  enum class WatchLane { Foreground, Reconnect };
+  struct PendingWatchEntries {
+    size_t foreground = 0;
+    size_t reconnect = 0;
+    WatchLane newest_lane = WatchLane::Foreground;
+
+    size_t& Count(WatchLane lane) {
+      return lane == WatchLane::Foreground ? foreground : reconnect;
+    }
+  };
+  void RecordWatchQueueEntry(model::TargetId target_id, WatchLane lane);
   void DrainWatchTargetQueue();
 
   /**
@@ -316,6 +327,10 @@ class RemoteStore : public TargetMetadataProvider,
   std::deque<model::TargetId> reconnect_watch_targets_;
   std::deque<model::TargetId> unwatch_watch_targets_;
   std::unordered_set<model::TargetId> queued_watch_targets_;
+  // Physical FIFO entries can outlive a canceled listen. Only the newest entry
+  // for a still-queued target owns its place in the scheduler.
+  std::unordered_map<model::TargetId, PendingWatchEntries>
+      pending_watch_entries_;
   std::unordered_set<model::TargetId> queued_unwatch_targets_;
   std::unordered_set<model::TargetId> sent_watch_targets_;
   std::unordered_set<model::TargetId> in_flight_watch_targets_;

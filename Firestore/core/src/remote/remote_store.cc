@@ -331,8 +331,16 @@ void RemoteStore::EnqueueWatchTarget(
     } else {
       reconnect_watch_targets_.push_back(target_id);
     }
+    RecordWatchQueueEntry(target_id, high_priority ? WatchLane::Foreground
+                                                   : WatchLane::Reconnect);
   }
   DrainWatchTargetQueue();
+}
+
+void RemoteStore::RecordWatchQueueEntry(TargetId target_id, WatchLane lane) {
+  auto& entries = pending_watch_entries_[target_id];
+  ++entries.Count(lane);
+  entries.newest_lane = lane;
 }
 
 void RemoteStore::DrainWatchTargetQueue() {
@@ -340,16 +348,30 @@ void RemoteStore::DrainWatchTargetQueue() {
     return;
   }
 
-  auto prune_stale = [&](std::deque<TargetId>& queue) {
+  auto pop_entry = [&](std::deque<TargetId>& queue, WatchLane lane) {
+    TargetId front = queue.front();
+    queue.pop_front();
+    auto it = pending_watch_entries_.find(front);
+    auto& entries = it->second;
+    --entries.Count(lane);
+    if (entries.foreground == 0 && entries.reconnect == 0) {
+      pending_watch_entries_.erase(it);
+    }
+    return front;
+  };
+
+  auto prune_stale = [&](std::deque<TargetId>& queue,
+                         WatchLane lane = WatchLane::Foreground) {
     while (!queue.empty()) {
-      TargetId front = queue.front();
-      if (queued_watch_targets_.count(front) > 0 &&
-          listen_targets_.count(front) > 0) {
+      const TargetId front = queue.front();
+      auto& entries = pending_watch_entries_.at(front);
+      // Each ID identifies one query. Earlier occurrences in the same FIFO
+      // precede its replacement; a canceled replay can also be in another FIFO.
+      if (queued_watch_targets_.count(front) && entries.newest_lane == lane &&
+          entries.Count(lane) == 1) {
         return;
       }
-      queue.pop_front();
-      queued_watch_targets_.erase(front);
-      watch_purpose_overrides_.erase(front);
+      pop_entry(queue, lane);
     }
   };
 
@@ -364,8 +386,8 @@ void RemoteStore::DrainWatchTargetQueue() {
   };
 
   auto dispatch_one = [&](std::deque<TargetId>& queue, bool high_priority) {
-    TargetId target_id = queue.front();
-    queue.pop_front();
+    TargetId target_id = pop_entry(
+        queue, high_priority ? WatchLane::Foreground : WatchLane::Reconnect);
     queued_watch_targets_.erase(target_id);
     auto found = listen_targets_.find(target_id);
     if (found == listen_targets_.end()) {
@@ -410,7 +432,7 @@ void RemoteStore::DrainWatchTargetQueue() {
   bool dispatched_unwatch = false;
   while (in_flight_watch_targets_.size() < max_total) {
     prune_stale(high_priority_watch_targets_);
-    prune_stale(reconnect_watch_targets_);
+    prune_stale(reconnect_watch_targets_, WatchLane::Reconnect);
     prune_stale_unwatches();
 
     const bool has_high = !high_priority_watch_targets_.empty();
@@ -479,6 +501,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   reconnect_watch_targets_.clear();
   unwatch_watch_targets_.clear();
   queued_watch_targets_.clear();
+  pending_watch_entries_.clear();
   queued_unwatch_targets_.clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
@@ -499,6 +522,7 @@ void RemoteStore::OnWatchStreamOpen() {
   reconnect_watch_targets_.clear();
   unwatch_watch_targets_.clear();
   queued_watch_targets_.clear();
+  pending_watch_entries_.clear();
   queued_unwatch_targets_.clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
@@ -533,6 +557,7 @@ void RemoteStore::OnWatchStreamOpen() {
   for (TargetId target_id : target_ids) {
     queued_watch_targets_.insert(target_id);
     reconnect_watch_targets_.push_back(target_id);
+    RecordWatchQueueEntry(target_id, WatchLane::Reconnect);
   }
   DrainWatchTargetQueue();
 }
@@ -654,6 +679,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
                 queued_watch_targets_.insert(target_id).second) {
               high_priority_watch_targets_.push_back(target_id);
               release_watch_slots = true;
+              RecordWatchQueueEntry(target_id, WatchLane::Foreground);
             }
           }
         }
