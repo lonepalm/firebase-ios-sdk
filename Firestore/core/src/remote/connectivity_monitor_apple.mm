@@ -37,6 +37,67 @@
 #include "Firestore/core/src/util/log.h"
 #include "absl/memory/memory.h"
 
+#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+// Observe from process startup: Firestore can create its first monitor well
+// into a background interval. Subscribing and reading its start time must be
+// atomic with respect to the next UIKit notification.
+typedef void (^FSTLifecycleObserver)(BOOL background, double time);
+
+@interface FSTConnectivityLifecycle : NSObject
++ (void)addObserver:(FSTLifecycleObserver)observer
+    backgroundSince:(double*)start;
++ (void)removeObserver:(FSTLifecycleObserver)observer;
+@end
+
+@implementation FSTConnectivityLifecycle
+
+static double backgroundStart;
+static NSMutableArray<FSTLifecycleObserver>* lifecycleObservers;
+
++ (void)load {
+  lifecycleObservers = [NSMutableArray array];
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  [center addObserver:self
+             selector:@selector(transition:)
+                 name:UIApplicationDidEnterBackgroundNotification
+               object:nil];
+  [center addObserver:self
+             selector:@selector(transition:)
+                 name:UIApplicationWillEnterForegroundNotification
+               object:nil];
+}
+
++ (void)transition:(NSNotification*)notification {
+  BOOL background =
+      [notification.name isEqual:UIApplicationDidEnterBackgroundNotification];
+  @synchronized(self) {
+    double now =
+        static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9;
+    if (background && backgroundStart) return;
+    backgroundStart = background ? now : 0;
+    for (FSTLifecycleObserver observer in lifecycleObservers) {
+      observer(background, now);
+    }
+  }
+}
+
++ (void)addObserver:(FSTLifecycleObserver)observer
+    backgroundSince:(double*)start {
+  @synchronized(self) {
+    *start = backgroundStart;
+    [lifecycleObservers addObject:observer];
+  }
+}
+
++ (void)removeObserver:(FSTLifecycleObserver)observer {
+  @synchronized(self) {
+    [lifecycleObservers removeObjectIdenticalTo:observer];
+  }
+}
+
+@end
+#endif
+
 namespace firebase {
 namespace firestore {
 namespace remote {
@@ -49,10 +110,6 @@ using util::TimerId;
 
 constexpr double kShortBackgroundRestartThresholdSeconds = 15.0;
 constexpr auto kInterfaceSwitchDebounceDelay = std::chrono::seconds(2);
-
-double ContinuousNow() {
-  return static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9;
-}
 
 // Even generations are disabled. Handler access is confined to the main thread;
 // worker callbacks only read this atomic and never retain an account's handler.
@@ -167,8 +224,13 @@ double DiagnosticNow() { return [NSProcessInfo processInfo].systemUptime; }
 thread_local SnapshotDeliveryDiagnostic snapshot_delivery;
 SnapshotDeliveryDiagnostic CurrentSnapshotDeliveryDiagnostic() {
   const uint64_t g = snapshot_delivery.generation;
-  return (g && g == ListenerDiagnosticGeneration()) ? snapshot_delivery
-                                                    : SnapshotDeliveryDiagnostic{};
+  if (!g) return {};
+  const bool app_callback =
+      snapshot_delivery.source ==
+      SnapshotDeliveryDiagnostic::Source::SnapshotCallback;
+  const auto current =
+      app_callback ? DiagnosticGeneration() : ListenerDiagnosticGeneration();
+  return g == current ? snapshot_delivery : SnapshotDeliveryDiagnostic{};
 }
 SnapshotDeliveryDiagnostic SetSnapshotDeliveryDiagnostic(SnapshotDeliveryDiagnostic value) {
   const auto previous = snapshot_delivery;
@@ -277,7 +339,9 @@ void EmitListenerDiagnostic(uint64_t generation, uint64_t listener_id,
     if (generation != ListenerDiagnosticGeneration() || !listener_diagnostic_handler) return;
     ScopedSnapshotDeliveryDiagnostic delivery_scope(
         (is_snapshot && ready_at > 0)
-            ? SnapshotDeliveryDiagnostic{generation, ready_at, DiagnosticNow()}
+            ? SnapshotDeliveryDiagnostic{generation, ready_at, DiagnosticNow(),
+                                         SnapshotDeliveryDiagnostic::Source::
+                                             ListenerDiagnosticHandler}
             : SnapshotDeliveryDiagnostic{});
     NSMutableDictionary<NSString*, id>* payload = [@{
       @"listener_id": @(listener_id),
@@ -407,6 +471,9 @@ void ConnectivityMonitorApple::HandlePathUpdate(
     path_debounce_timer_.Cancel();
     pending_path_status_.reset();
     action = @"unchanged";
+  } else if (pending_path_status_ == status) {
+    // The original interface-switch deadline still applies.
+    action = @"debounced";
   } else if (previous_status.value() != NetworkStatus::Unavailable &&
              status != NetworkStatus::Unavailable) {
     // Debounce transient Wi-Fi <-> cellular switches (e.g. Wi-Fi Assist) so
@@ -497,10 +564,9 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
   if (!effective_status.has_value()) {
     action = @"skip_unknown";
   } else if (effective_status.value() == NetworkStatus::Unavailable) {
-    if (deferred_status.has_value()) {
-      MaybeInvokeCallbacks(NetworkStatus::Unavailable);
-    }
-    action = @"skip_unavailable";
+    notify = deferred_status.has_value() && previous_status != effective_status;
+    if (notify) InvokeCallbacks(NetworkStatus::Unavailable);
+    action = notify ? @"notify" : @"skip_unavailable";
   } else if (bg_duration >= kShortBackgroundRestartThresholdSeconds || path_changed) {
     InvokeCallbacks(effective_status.value());
     notify = true;
@@ -525,6 +591,28 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
 
   std::weak_ptr<State> weak_state = state_;
   std::weak_ptr<AsyncQueue> weak_queue = queue();
+
+#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+  lifecycle_observer_ = ^(BOOL background, double time) {
+    if (weak_state.expired()) return;
+    auto q = weak_queue.lock();
+    if (!q) return;
+    const auto generation = DiagnosticGeneration();
+    const double observed_at = !background && generation ? DiagnosticNow() : 0;
+    q->EnqueueRelaxed([raw_this = this, weak_state, background, time,
+                       generation, observed_at] {
+      if (weak_state.expired()) return;
+      if (background) {
+        raw_this->HandleDidEnterBackground(time);
+      } else {
+        raw_this->HandleWillEnterForeground(generation, observed_at, time);
+      }
+    });
+  };
+  [FSTConnectivityLifecycle addObserver:lifecycle_observer_
+                        backgroundSince:&background_entered_at_];
+  in_background_ = background_entered_at_ != 0;
+#endif
 
   if (start_path_monitor) {
     monitor_ = nw_path_monitor_create();
@@ -564,50 +652,6 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
 
     nw_path_monitor_start(monitor_);
   }
-
-#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
-  this->background_observer_ = [[NSNotificationCenter defaultCenter]
-      addObserverForName:UIApplicationDidEnterBackgroundNotification
-                  object:nil
-                   queue:[NSOperationQueue mainQueue]
-              usingBlock:^(NSNotification* note) {
-                (void)note;
-                if (weak_state.expired()) return;
-                auto q = weak_queue.lock();
-                if (!q) return;
-
-                const double backgrounded_at = ContinuousNow();
-                q->Enqueue([raw_this = this, weak_state, backgrounded_at] {
-                  if (weak_state.expired()) return;
-                  raw_this->HandleDidEnterBackground(backgrounded_at);
-                });
-              }];
-
-  this->observer_ = [[NSNotificationCenter defaultCenter]
-      addObserverForName:UIApplicationWillEnterForegroundNotification
-                  object:nil
-                   queue:[NSOperationQueue mainQueue]
-              usingBlock:^(NSNotification* note) {
-                (void)note;
-                // Do not hold a strong ref to State across Enqueue. Like the
-                // update handler above, this block is not synchronized with
-                // the destructor, so it must not extend State's lifetime.
-                if (weak_state.expired()) return;
-                auto q = weak_queue.lock();
-                if (!q) return;
-
-                const double foregrounded_at = ContinuousNow();
-                const auto generation = diagnostic_generation.load();
-                const double observed_at = (generation & 1) ? [NSProcessInfo processInfo].systemUptime : 0;
-                q->Enqueue([raw_this = this, weak_state, generation, observed_at, foregrounded_at] {
-                  // Reliable because this lambda and the destructor run on the
-                  // same serial AsyncQueue (see update handler above).
-                  if (weak_state.expired()) return;
-
-                  raw_this->HandleWillEnterForeground(generation, observed_at, foregrounded_at);
-                });
-              }];
-#endif
 }
 
 ConnectivityMonitorApple::~ConnectivityMonitorApple() {
@@ -618,14 +662,7 @@ ConnectivityMonitorApple::~ConnectivityMonitorApple() {
   path_debounce_timer_.Cancel();
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
-  if (this->background_observer_) {
-    [[NSNotificationCenter defaultCenter] removeObserver:this->background_observer_];
-    this->background_observer_ = nil;
-  }
-  if (this->observer_) {
-    [[NSNotificationCenter defaultCenter] removeObserver:this->observer_];
-    this->observer_ = nil;
-  }
+  [FSTConnectivityLifecycle removeObserver:lifecycle_observer_];
 #endif
 
   if (monitor_) {

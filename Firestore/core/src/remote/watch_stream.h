@@ -110,6 +110,13 @@ class WatchStream : public Stream {
   virtual /*virtual for tests only*/ void UnwatchTargetId(
       model::TargetId target_id);
 
+ protected:
+  // Used by both the wire transport and the in-memory spec test transport.
+  void RecordWatchRequest(model::TargetId target_id);
+  void RecordUnwatchRequest(model::TargetId target_id);
+  void RecordWatchResponse(const WatchChange& change,
+                           const model::SnapshotVersion& version);
+
  private:
   std::unique_ptr<GrpcStream> CreateGrpcStream(
       GrpcConnection* grpc_connection,

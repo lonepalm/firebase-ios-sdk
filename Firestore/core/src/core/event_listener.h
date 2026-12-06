@@ -19,8 +19,10 @@
 
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/executor.h"
 #include "Firestore/core/src/util/status_fwd.h"
 #include "Firestore/core/src/util/statusor.h"
@@ -29,6 +31,8 @@
 namespace firebase {
 namespace firestore {
 namespace core {
+
+class ViewSnapshot;
 
 /**
  * A general interface for listening to events internally.
@@ -140,9 +144,17 @@ void AsyncEventListener<T>::OnEvent(util::StatusOr<T> maybe_value) {
   // until the executor gets around to calling.
   std::shared_ptr<AsyncEventListener<T>> shared_this = this->shared_from_this();
 
-  executor_->Execute([shared_this, maybe_value]() {
+  const auto generation =
+      std::is_same<T, ViewSnapshot>::value && maybe_value.ok()
+          ? remote::DiagnosticGeneration()
+          : 0;
+  const double ready_at = generation ? remote::DiagnosticNow() : 0;
+  executor_->Execute([shared_this, maybe_value = std::move(maybe_value),
+                      generation, ready_at]() mutable {
     std::lock_guard<std::recursive_mutex> lock(shared_this->mutex_);
     if (!shared_this->muted_) {
+      remote::ScopedSnapshotDeliveryDiagnostic context(
+          {generation, ready_at, generation ? remote::DiagnosticNow() : 0});
       shared_this->delegate_->OnEvent(std::move(maybe_value));
     }
   });

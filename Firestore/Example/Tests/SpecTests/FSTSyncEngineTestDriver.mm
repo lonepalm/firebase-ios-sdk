@@ -395,6 +395,12 @@ NS_ASSUME_NONNULL_BEGIN
   return _datastore->watch_stream_request_count();
 }
 
+- (size_t)queuedWatchTargetCount {
+  size_t count;
+  _workerQueue->EnqueueBlocking([&] { count = _remoteStore->QueuedWatchTargetCountForTesting(); });
+  return count;
+}
+
 - (void)disableNetwork {
   _workerQueue->EnqueueBlocking([&] {
     // Make sure to execute all writes that are currently queued. This allows us

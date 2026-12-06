@@ -76,10 +76,8 @@ model::TargetId EventManager::AddQueryListener(
   }
 
   {
-    const bool track_one_shot =
-        remote::ReadTrackingEnabled() &&
-        listener->listen_options().wait_for_sync_when_online();
-    remote::ScopedOneShotListen one_shot_scope(track_one_shot);
+    remote::ScopedOneShotListen one_shot_scope(
+        listener->listen_options().wait_for_sync_when_online());
     switch (listener_action) {
       case ListenerSetupAction::InitializeLocalListenAndRequireWatchConnection:
         query_info.target_id = query_event_source_->Listen(
@@ -96,8 +94,7 @@ model::TargetId EventManager::AddQueryListener(
         break;
     }
   }
-  if (!first_listen && remote::ReadTrackingEnabled() &&
-      listener->listens_to_remote_store() &&
+  if (!first_listen && listener->listens_to_remote_store() &&
       !listener->listen_options().wait_for_sync_when_online() &&
       query_info.target_id != 0) {
     query_event_source_->ClearTargetOneShot(query_info.target_id);

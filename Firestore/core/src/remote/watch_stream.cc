@@ -112,9 +112,8 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
   auto* d = GetDiagnostics();
   if (!d) return;
   const double now = DiagnosticNow();
-  double backoff_ms = 0;
+  const double backoff_ms = d->backoff_at ? (now - d->backoff_at) * 1000 : 0;
   if (std::strcmp(stage, "start") == 0) {
-    backoff_ms = d->backoff_at ? (now - d->backoff_at) * 1000 : 0;
     d->backoff_at = 0;
     d->started_at = now;
     ++d->attempt;
@@ -211,24 +210,26 @@ WatchStream::WatchStream(
       callback_{NOT_NULL(callback)} {
 }
 
-void WatchStream::WatchQuery(const TargetData& query) {
-  EnsureOnQueue();
-
+void WatchStream::RecordWatchRequest(TargetId target_id) {
   if (auto* d = GetDiagnostics()) {
-    auto it = d->targets.find(query.target_id());
+    auto it = d->targets.find(target_id);
     if (it == d->targets.end() || it->second.current) ++d->pending_count;
-    d->targets[query.target_id()] = {DiagnosticNow(), false, false};
+    d->targets[target_id] = {DiagnosticNow(), false, false};
     d->awaiting_snapshot = true;
     ScheduleDiagnostic();
   }
+}
+
+void WatchStream::WatchQuery(const TargetData& query) {
+  EnsureOnQueue();
+
+  RecordWatchRequest(query.target_id());
   auto request = watch_serializer_.EncodeWatchRequest(query);
   LOG_DEBUG("%s watch: %s", GetDebugDescription(), request.ToString());
   Write(MakeByteBuffer(request));
 }
 
-void WatchStream::UnwatchTargetId(TargetId target_id) {
-  EnsureOnQueue();
-
+void WatchStream::RecordUnwatchRequest(TargetId target_id) {
   if (auto* d = GetDiagnostics()) {
     auto it = d->targets.find(target_id);
     if (it != d->targets.end()) {
@@ -238,6 +239,12 @@ void WatchStream::UnwatchTargetId(TargetId target_id) {
     if (d->targets.empty()) d->awaiting_snapshot = false;
     if (!d->pending_count && !d->awaiting_snapshot) diagnostic_timer_.Cancel();
   }
+}
+
+void WatchStream::UnwatchTargetId(TargetId target_id) {
+  EnsureOnQueue();
+
+  RecordUnwatchRequest(target_id);
   auto request = watch_serializer_.EncodeUnwatchRequest(target_id);
 
   LOG_DEBUG("%s unwatch: %s", GetDebugDescription(), request.ToString());
@@ -281,6 +288,14 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
     return reader.status();
   }
 
+  RecordWatchResponse(*watch_change, version);
+  callback_->OnWatchStreamChange(*watch_change, version);
+
+  return Status::OK();
+}
+
+void WatchStream::RecordWatchResponse(const WatchChange& watch_change,
+                                      const model::SnapshotVersion& version) {
   if (auto* d = GetDiagnostics()) {
     const double now = DiagnosticNow();
     ++d->responses;
@@ -288,11 +303,11 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
     ++d->responses_since_snapshot;
     // Also detect established listeners receiving changes without a subsequent
     // consistent snapshot. Payloads and document paths are never recorded.
-    if (watch_change->type() != WatchChange::Type::TargetChange)
+    if (watch_change.type() != WatchChange::Type::TargetChange)
       d->awaiting_snapshot = true;
     bool became_current = false;
-    if (watch_change->type() == WatchChange::Type::TargetChange) {
-      const auto& change = static_cast<const WatchTargetChange&>(*watch_change);
+    if (watch_change.type() == WatchChange::Type::TargetChange) {
+      const auto& change = static_cast<const WatchTargetChange&>(watch_change);
       auto update = [&](Diagnostics::Target& target) {
         switch (change.state()) {
           case WatchTargetChangeState::Added: target.acknowledged = true; break;
@@ -312,7 +327,9 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
           d->targets.clear(); d->pending_count = 0; d->awaiting_snapshot = false;
         } else {
           for (auto& entry : d->targets) {
-            if (change.state() == WatchTargetChangeState::Current && !entry.second.acknowledged) {
+            if (!entry.second.acknowledged &&
+                (change.state() == WatchTargetChangeState::Current ||
+                 change.state() == WatchTargetChangeState::Reset)) {
               continue;
             }
             update(entry.second);
@@ -350,9 +367,6 @@ Status WatchStream::NotifyStreamResponse(const grpc::ByteBuffer& message) {
       RecordStreamDiagnostic("consistent_snapshot");
     ScheduleDiagnostic();
   }
-  callback_->OnWatchStreamChange(*watch_change, version);
-
-  return Status::OK();
 }
 
 void WatchStream::NotifyStreamClose(const Status& status) {

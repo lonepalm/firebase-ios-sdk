@@ -54,6 +54,7 @@ using remote::WatchTargetChangeState;
 }
 
 - (void)tearDown {
+  remote::SetConnectivityDiagnosticHandler(nil);
   remote::SetReadEventHandler(nil);
   [_driver shutdown];
   remote::SetWatchTargetPacingLimits(_reconnectLimit, _foregroundLimit);
@@ -180,6 +181,57 @@ using remote::WatchTargetChangeState;
 
 - (void)testExistenceFilterMismatchPreservesPendingRemovalSlot {
   [self checkRemovalSlotWithPendingMismatch:YES];
+}
+
+- (void)testPersistentListenerJoiningWhileTrackingIsOffClearsOneShotAttribution {
+  NSMutableArray<NSString *> *kinds = [NSMutableArray array];
+  void (^handler)(NSDictionary<NSString *, id> *) = ^(NSDictionary<NSString *, id> *event) {
+    [kinds addObject:event[@"kind"]];
+  };
+  remote::SetReadEventHandler(handler);
+  core::Query query(model::ResourcePath::FromString("shared"));
+  auto target = [_driver addUserListenerWithQuery:query
+                                          options:core::ListenOptions(false, false, true)];
+  XCTAssertEqualObjects(kinds, (@[ @"oneshot_target_sent" ]));
+  remote::SetReadEventHandler(nil);
+  XCTAssertEqual([self listen:query], target);
+  remote::SetReadEventHandler(handler);
+  [self send:WatchTargetChangeState::Added targets:{target}];
+  [self send:WatchTargetChangeState::Current targets:{target}];
+  XCTAssertEqualObjects(kinds.lastObject, @"listen_empty");
+}
+
+- (void)testOneShotQueuedBeforeTrackingIsEnabled {
+  [_driver disableNetwork];
+  core::Query query(model::ResourcePath::FromString("oneShot"));
+  [_driver addUserListenerWithQuery:query options:core::ListenOptions(false, false, true)];
+  NSMutableArray<NSString *> *kinds = [NSMutableArray array];
+  remote::SetReadEventHandler(^(NSDictionary<NSString *, id> *event) {
+    [kinds addObject:event[@"kind"]];
+  });
+  [_driver enableNetwork];
+  XCTAssertEqualObjects(kinds, (@[ @"oneshot_target_sent" ]));
+  [_driver removeUserListenerWithQuery:query];
+}
+
+- (void)testBroadcastResetBeforeAddAckDoesNotRestartConsistentSnapshotWait {
+  XCTestExpectation *progress = [self expectationWithDescription:@"Progress after RESET"];
+  remote::SetConnectivityDiagnosticHandler(^(NSDictionary<NSString *, id> *event) {
+    if ([event[@"stage"] isEqual:@"progress"]) {
+      XCTAssertEqualObjects(event[@"unacknowledged_targets"], @1);
+      XCTAssertEqualObjects(event[@"pending_current_targets"], @1);
+      XCTAssertEqualObjects(event[@"awaiting_consistent_snapshot"], @NO);
+      [progress fulfill];
+    }
+  });
+  core::Query query(model::ResourcePath::FromString("unacknowledged"));
+  [self listen:query];
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {})
+              snapshotVersion:model::SnapshotVersion(Timestamp(1, 0))];
+  [self send:WatchTargetChangeState::Reset targets:{}];
+  [_driver runTimer:firebase::firestore::util::TimerId::ListenStreamDiagnostic];
+  [self waitForExpectations:@[ progress ] timeout:2];
+  [_driver removeUserListenerWithQuery:query];
 }
 
 - (void)testBroadcastResetCountsOnlyAcknowledgedEmptyTargets {

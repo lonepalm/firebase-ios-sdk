@@ -229,7 +229,6 @@ void Stream::InhibitBackoff() {
   HARD_ASSERT(!IsStarted(),
               "Can only cancel backoff in a stopped state (was %s)", state_);
 
-  RecordStreamDiagnostic("backoff_cancelled");
   // Clear the error condition.
   state_ = State::Initial;
   backoff_.Reset();
@@ -299,6 +298,9 @@ void Stream::Close(const Status& status) {
   }
   HARD_ASSERT(IsStarted(), "Trying to close a non-started stream");
 
+  if (state_ == State::Backoff) {
+    RecordStreamDiagnostic("backoff_cancelled");
+  }
   RecordStreamDiagnostic("close", static_cast<int>(status.code()));
 
   // Step 2 (both): cancel any outstanding timers (they're guaranteed not to
