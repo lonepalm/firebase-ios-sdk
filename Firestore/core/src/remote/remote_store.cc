@@ -890,7 +890,8 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
     }
     if (was_sent) {
       EnqueueUnwatchTarget(target_id);
-    } else {
+    } else if (pending_unwatch_counts_.count(target_id) == 0) {
+      // An outstanding unwatch still owns its slot until the server replies.
       in_flight_watch_targets_.erase(target_id);
       in_flight_high_priority_targets_.erase(target_id);
       in_flight_reconnect_targets_.erase(target_id);
