@@ -141,6 +141,47 @@ using remote::WatchTargetChangeState;
   }
 }
 
+- (void)checkRemovalSlotWithPendingMismatch:(BOOL)mismatch {
+  core::Query messages(model::ResourcePath::FromString("messages"));
+  auto original = [self listen:messages];
+  [self send:WatchTargetChangeState::Added targets:{original}];
+  [self send:WatchTargetChangeState::Current targets:{original}];
+  if (mismatch) {
+    remote::ExistenceFilterWatchChange change(remote::ExistenceFilter(1, absl::nullopt), original);
+    [_driver receiveWatchChange:change snapshotVersion:model::SnapshotVersion::None()];
+  }
+
+  [_driver removeUserListenerWithQuery:messages];
+  XCTAssertFalse([_driver activeTargets].count(original));
+  XCTAssertEqual([self listen:messages], original);
+  auto first = [self listen:core::Query(model::ResourcePath::FromString("users/first"))];
+  XCTAssertTrue([_driver activeTargets].count(first));
+
+  // Apply the snapshot while the old removal and the first document listen occupy both slots.
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("boundary"))
+              snapshotVersion:model::SnapshotVersion(Timestamp(1, 0))];
+  auto second = [self listen:core::Query(model::ResourcePath::FromString("users/second"))];
+  XCTAssertEqual(_driver.watchStreamRequestCount, 2);
+  XCTAssertFalse([_driver activeTargets].count(second));
+
+  [self send:WatchTargetChangeState::Removed targets:{original}];
+  XCTAssertEqual(_driver.watchStreamRequestCount, 3);
+  [self send:WatchTargetChangeState::Added targets:{first}];
+  [self send:WatchTargetChangeState::Current targets:{first}];
+  XCTAssertEqual(_driver.watchStreamRequestCount, 4);
+  XCTAssertTrue([_driver activeTargets].count(second));
+  XCTAssertTrue([_driver activeTargets].count(original));
+}
+
+- (void)testRemovalOccupiesSlotUntilAcknowledged {
+  [self checkRemovalSlotWithPendingMismatch:NO];
+}
+
+- (void)testExistenceFilterMismatchPreservesPendingRemovalSlot {
+  [self checkRemovalSlotWithPendingMismatch:YES];
+}
+
 - (void)testBroadcastResetCountsOnlyAcknowledgedEmptyTargets {
   NSMutableArray<NSString *> *emptyPaths = [NSMutableArray array];
   remote::SetReadEventHandler(^(NSDictionary<NSString *, id> *event) {
