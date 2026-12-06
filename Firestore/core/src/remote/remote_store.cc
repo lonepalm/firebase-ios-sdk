@@ -64,6 +64,8 @@ constexpr int kMaxPendingWrites = 10;
 
 namespace {
 
+constexpr size_t kMaxDocumentsBeforeWaitingQuery = 4;
+
 std::string TargetTrackingPath(const core::TargetOrPipeline& target_or_pipeline,
                                bool* is_document_out) {
   if (target_or_pipeline.IsPipeline()) {
@@ -424,7 +426,8 @@ void RemoteStore::DrainWatchTargetQueue() {
     prune_stale_unwatches();
 
     const bool has_doc = !document_watch_targets_.empty();
-    const bool has_high = has_doc || !high_priority_watch_targets_.empty();
+    const bool has_query = !high_priority_watch_targets_.empty();
+    const bool has_high = has_doc || has_query;
     const bool has_reconnect = !reconnect_watch_targets_.empty();
     const bool has_unwatch = !unwatch_watch_targets_.empty();
     const bool has_background = has_reconnect || has_unwatch;
@@ -444,9 +447,14 @@ void RemoteStore::DrainWatchTargetQueue() {
     }
 
     if (can_dispatch_high) {
-      if (has_doc) {
+      // Count across drain calls: a single CURRENT often frees just one slot.
+      if (has_doc && (!has_query || documents_ahead_of_query_ <
+                                        kMaxDocumentsBeforeWaitingQuery)) {
+        documents_ahead_of_query_ =
+            has_query ? documents_ahead_of_query_ + 1 : 0;
         dispatch_one(document_watch_targets_, /*high_priority=*/true);
       } else {
+        documents_ahead_of_query_ = 0;
         dispatch_one(high_priority_watch_targets_, /*high_priority=*/true);
       }
     } else if (has_reconnect && has_unwatch) {
@@ -490,6 +498,7 @@ void RemoteStore::StartWatchStream() {
 
 void RemoteStore::CleanUpWatchStreamState() {
   watch_change_aggregator_.reset();
+  documents_ahead_of_query_ = 0;
   document_watch_targets_.clear();
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
@@ -511,6 +520,7 @@ void RemoteStore::CleanUpWatchStreamState() {
 }
 
 void RemoteStore::OnWatchStreamOpen() {
+  documents_ahead_of_query_ = 0;
   document_watch_targets_.clear();
   high_priority_watch_targets_.clear();
   reconnect_watch_targets_.clear();
