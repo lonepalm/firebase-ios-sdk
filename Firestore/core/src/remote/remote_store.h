@@ -17,7 +17,7 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_REMOTE_STORE_H_
 #define FIRESTORE_CORE_SRC_REMOTE_REMOTE_STORE_H_
 
-#include <deque>
+#include <list>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -176,6 +176,12 @@ class RemoteStore : public TargetMetadataProvider,
   void StopListening(model::TargetId target_id);
   void ClearTargetOneShot(model::TargetId target_id);
 
+  size_t QueuedWatchTargetCountForTesting() const {
+    return document_watch_targets_.size() +
+           high_priority_watch_targets_.size() +
+           reconnect_watch_targets_.size();
+  }
+
   /**
    * Attempts to fill our write pipeline with writes from the `LocalStore`.
    *
@@ -232,19 +238,8 @@ class RemoteStore : public TargetMetadataProvider,
   void EnqueueUnwatchTarget(model::TargetId target_id);
   void EnqueueWatchTarget(
       model::TargetId target_id,
-      bool high_priority,
       absl::optional<local::QueryPurpose> purpose_override = absl::nullopt);
-  enum class WatchLane { Foreground, Reconnect };
-  struct PendingWatchEntries {
-    size_t foreground = 0;
-    size_t reconnect = 0;
-    WatchLane newest_lane = WatchLane::Foreground;
-
-    size_t& Count(WatchLane lane) {
-      return lane == WatchLane::Foreground ? foreground : reconnect;
-    }
-  };
-  void RecordWatchQueueEntry(model::TargetId target_id, WatchLane lane);
+  void QueueForegroundWatch(model::TargetId target_id);
   void DrainWatchTargetQueue();
 
   /**
@@ -324,16 +319,37 @@ class RemoteStore : public TargetMetadataProvider,
   uint64_t next_watch_listen_order_ = 0;
   std::unordered_map<model::TargetId, uint64_t> watch_listen_order_;
   size_t documents_ahead_of_query_ = 0;
-  std::deque<model::TargetId> document_watch_targets_;
-  std::deque<model::TargetId> high_priority_watch_targets_;
-  std::deque<model::TargetId> reconnect_watch_targets_;
-  std::deque<model::TargetId> unwatch_watch_targets_;
-  std::unordered_set<model::TargetId> queued_watch_targets_;
-  // Physical FIFO entries can outlive a canceled listen. Only the newest entry
-  // for a still-queued target owns its place in the scheduler.
-  std::unordered_map<model::TargetId, PendingWatchEntries>
-      pending_watch_entries_;
-  std::unordered_set<model::TargetId> queued_unwatch_targets_;
+  // Stable list iterators let a cancellation unlink its exact FIFO entry,
+  // including entries behind a live target while all pacing slots are full.
+  class TargetQueue {
+   public:
+    TargetQueue() = default;
+    TargetQueue(const TargetQueue&) = delete;
+    TargetQueue& operator=(const TargetQueue&) = delete;
+
+    void Push(model::TargetId id);
+    void Erase(model::TargetId id);
+    model::TargetId Pop();
+    void Clear();
+    bool contains(model::TargetId id) const {
+      return positions_.count(id) != 0;
+    }
+    bool empty() const {
+      return entries_.empty();
+    }
+    size_t size() const {
+      return entries_.size();
+    }
+
+   private:
+    std::list<model::TargetId> entries_;
+    std::unordered_map<model::TargetId, std::list<model::TargetId>::iterator>
+        positions_;
+  };
+  TargetQueue document_watch_targets_;
+  TargetQueue high_priority_watch_targets_;
+  TargetQueue reconnect_watch_targets_;
+  TargetQueue unwatch_watch_targets_;
   std::unordered_set<model::TargetId> sent_watch_targets_;
   std::unordered_set<model::TargetId> in_flight_watch_targets_;
   std::unordered_set<model::TargetId> in_flight_high_priority_targets_;

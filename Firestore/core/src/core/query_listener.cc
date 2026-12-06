@@ -101,21 +101,15 @@ QueryListener::~QueryListener() {
 }
 
 void QueryListener::RegisterTracking() {
-  if (registered_active_ || diagnostic_listener_id_ != 0 ||
-      !listens_to_remote_store() || options_.wait_for_sync_when_online()) {
+  if (registered_active_ || !listens_to_remote_store() ||
+      options_.wait_for_sync_when_online()) {
     return;
   }
-  const bool track_active = remote::ReadTrackingEnabled();
   const uint64_t generation = remote::ListenerDiagnosticGeneration();
-  if (!track_active && !generation) {
-    return;
-  }
   bool is_document = false;
   std::string path = QueryTrackingPath(query_, &is_document);
-  if (track_active) {
-    registered_active_ = true;
-    remote::RegisterActiveListener(this, is_document, path);
-  }
+  registered_active_ = true;
+  remote::RegisterActiveListener(this, is_document, path);
   if (generation) {
     diagnostic_generation_ = generation;
     diagnostic_listener_id_ = remote::NextDiagnosticID();

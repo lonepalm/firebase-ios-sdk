@@ -184,7 +184,7 @@ void RemoteStore::Listen(TargetData target_data) {
   // Mark this as something the client is currently listening for.
   listen_targets_[target_key] = std::move(target_data);
   watch_listen_order_[target_key] = ++next_watch_listen_order_;
-  if (ReadTrackingEnabled() && IsCurrentListenOneShot()) {
+  if (IsCurrentListenOneShot()) {
     one_shot_watch_targets_.insert(target_key);
   }
 
@@ -195,7 +195,7 @@ void RemoteStore::Listen(TargetData target_data) {
     // Cancel any armed idle-shutdown timer immediately, even if this target
     // must wait behind the pacing budget before WatchQuery() is written.
     watch_stream_->CancelIdleCheck();
-    EnqueueWatchTarget(target_key, /*high_priority=*/true);
+    EnqueueWatchTarget(target_key);
   }
 }
 
@@ -205,7 +205,9 @@ void RemoteStore::StopListening(TargetId target_id) {
               "StopListening: target not currently watched: %s", target_id);
 
   watch_listen_order_.erase(target_id);
-  queued_watch_targets_.erase(target_id);
+  document_watch_targets_.Erase(target_id);
+  high_priority_watch_targets_.Erase(target_id);
+  reconnect_watch_targets_.Erase(target_id);
   deferred_reattach_targets_.erase(target_id);
   watch_purpose_overrides_.erase(target_id);
   if (!watch_target_is_cold_.empty()) {
@@ -228,7 +230,7 @@ void RemoteStore::StopListening(TargetId target_id) {
       EnqueueUnwatchTarget(target_id);
     }
   } else {
-    queued_unwatch_targets_.erase(target_id);
+    unwatch_watch_targets_.Erase(target_id);
     in_flight_watch_targets_.erase(target_id);
     in_flight_high_priority_targets_.erase(target_id);
     in_flight_reconnect_targets_.erase(target_id);
@@ -305,15 +307,12 @@ void RemoteStore::EnqueueUnwatchTarget(TargetId target_id) {
     SendUnwatchRequest(target_id);
     return;
   }
-  if (queued_unwatch_targets_.insert(target_id).second) {
-    unwatch_watch_targets_.push_back(target_id);
-  }
+  unwatch_watch_targets_.Push(target_id);
   DrainWatchTargetQueue();
 }
 
 void RemoteStore::EnqueueWatchTarget(
     TargetId target_id,
-    bool high_priority,
     absl::optional<QueryPurpose> purpose_override) {
   if (purpose_override.has_value()) {
     watch_purpose_overrides_[target_id] = *purpose_override;
@@ -331,36 +330,51 @@ void RemoteStore::EnqueueWatchTarget(
   // target ID is acknowledged so rapid detach/reattach cycles on the same
   // persisted ID cannot bypass the pacing budget.
   if (pending_unwatch_counts_.count(target_id) > 0 ||
-      queued_unwatch_targets_.count(target_id) > 0) {
+      unwatch_watch_targets_.contains(target_id)) {
     deferred_reattach_targets_.insert(target_id);
     return;
   }
-  if (sent_watch_targets_.count(target_id) == 0 &&
-      queued_watch_targets_.insert(target_id).second) {
-    if (high_priority) {
-      auto found = listen_targets_.find(target_id);
-      const bool is_document =
-          found != listen_targets_.end() &&
-          !found->second.target_or_pipeline().IsPipeline() &&
-          found->second.target_or_pipeline().target().IsDocumentQuery();
-      if (is_document) {
-        document_watch_targets_.push_back(target_id);
-      } else {
-        high_priority_watch_targets_.push_back(target_id);
-      }
-    } else {
-      reconnect_watch_targets_.push_back(target_id);
-    }
-    RecordWatchQueueEntry(target_id, high_priority ? WatchLane::Foreground
-                                                   : WatchLane::Reconnect);
+  if (!sent_watch_targets_.count(target_id)) {
+    QueueForegroundWatch(target_id);
   }
   DrainWatchTargetQueue();
 }
 
-void RemoteStore::RecordWatchQueueEntry(TargetId target_id, WatchLane lane) {
-  auto& entries = pending_watch_entries_[target_id];
-  ++entries.Count(lane);
-  entries.newest_lane = lane;
+void RemoteStore::QueueForegroundWatch(TargetId target_id) {
+  // A listen already queued for replay retains its reconnect position.
+  if (reconnect_watch_targets_.contains(target_id)) return;
+  const auto& target = listen_targets_.at(target_id).target_or_pipeline();
+  auto& queue = !target.IsPipeline() && target.target().IsDocumentQuery()
+                    ? document_watch_targets_
+                    : high_priority_watch_targets_;
+  queue.Push(target_id);
+}
+
+void RemoteStore::TargetQueue::Push(TargetId id) {
+  auto inserted = positions_.emplace(id, entries_.end());
+  if (inserted.second) {
+    inserted.first->second = entries_.insert(entries_.end(), id);
+  }
+}
+
+void RemoteStore::TargetQueue::Erase(TargetId id) {
+  auto it = positions_.find(id);
+  if (it != positions_.end()) {
+    entries_.erase(it->second);
+    positions_.erase(it);
+  }
+}
+
+TargetId RemoteStore::TargetQueue::Pop() {
+  const TargetId id = entries_.front();
+  positions_.erase(id);
+  entries_.pop_front();
+  return id;
+}
+
+void RemoteStore::TargetQueue::Clear() {
+  positions_.clear();
+  entries_.clear();
 }
 
 void RemoteStore::DrainWatchTargetQueue() {
@@ -368,47 +382,8 @@ void RemoteStore::DrainWatchTargetQueue() {
     return;
   }
 
-  auto pop_entry = [&](std::deque<TargetId>& queue, WatchLane lane) {
-    TargetId front = queue.front();
-    queue.pop_front();
-    auto it = pending_watch_entries_.find(front);
-    auto& entries = it->second;
-    --entries.Count(lane);
-    if (entries.foreground == 0 && entries.reconnect == 0) {
-      pending_watch_entries_.erase(it);
-    }
-    return front;
-  };
-
-  auto prune_stale = [&](std::deque<TargetId>& queue,
-                         WatchLane lane = WatchLane::Foreground) {
-    while (!queue.empty()) {
-      const TargetId front = queue.front();
-      auto& entries = pending_watch_entries_.at(front);
-      // Each ID identifies one query. Earlier occurrences in the same FIFO
-      // precede its replacement; a canceled replay can also be in another FIFO.
-      if (queued_watch_targets_.count(front) && entries.newest_lane == lane &&
-          entries.Count(lane) == 1) {
-        return;
-      }
-      pop_entry(queue, lane);
-    }
-  };
-
-  auto prune_stale_unwatches = [&]() {
-    while (!unwatch_watch_targets_.empty()) {
-      TargetId front = unwatch_watch_targets_.front();
-      if (queued_unwatch_targets_.count(front) > 0) {
-        return;
-      }
-      unwatch_watch_targets_.pop_front();
-    }
-  };
-
-  auto dispatch_one = [&](std::deque<TargetId>& queue, bool high_priority) {
-    TargetId target_id = pop_entry(
-        queue, high_priority ? WatchLane::Foreground : WatchLane::Reconnect);
-    queued_watch_targets_.erase(target_id);
+  auto dispatch_one = [&](TargetQueue& queue, bool high_priority) {
+    TargetId target_id = queue.Pop();
     auto found = listen_targets_.find(target_id);
     if (found == listen_targets_.end()) {
       watch_purpose_overrides_.erase(target_id);
@@ -437,9 +412,7 @@ void RemoteStore::DrainWatchTargetQueue() {
   };
 
   auto dispatch_unwatch = [&]() {
-    TargetId target_id = unwatch_watch_targets_.front();
-    unwatch_watch_targets_.pop_front();
-    queued_unwatch_targets_.erase(target_id);
+    TargetId target_id = unwatch_watch_targets_.Pop();
     in_flight_high_priority_targets_.erase(target_id);
     in_flight_reconnect_targets_.insert(target_id);
     SendUnwatchRequest(target_id);
@@ -451,11 +424,6 @@ void RemoteStore::DrainWatchTargetQueue() {
 
   bool dispatched_unwatch = false;
   while (in_flight_watch_targets_.size() < max_total) {
-    prune_stale(document_watch_targets_);
-    prune_stale(high_priority_watch_targets_);
-    prune_stale(reconnect_watch_targets_, WatchLane::Reconnect);
-    prune_stale_unwatches();
-
     const bool has_doc = !document_watch_targets_.empty();
     const bool has_query = !high_priority_watch_targets_.empty();
     const bool has_high = has_doc || has_query;
@@ -508,7 +476,7 @@ void RemoteStore::DrainWatchTargetQueue() {
   // Unwatch writes cancel the idle check; re-arm idle shutdown once all queued
   // unwatches have been written if no active listeners remain.
   if (dispatched_unwatch && listen_targets_.empty() &&
-      queued_unwatch_targets_.empty() && watch_stream_->IsOpen()) {
+      unwatch_watch_targets_.empty() && watch_stream_->IsOpen()) {
     watch_stream_->MarkIdle();
   }
 }
@@ -530,13 +498,10 @@ void RemoteStore::StartWatchStream() {
 void RemoteStore::CleanUpWatchStreamState() {
   watch_change_aggregator_.reset();
   documents_ahead_of_query_ = 0;
-  document_watch_targets_.clear();
-  high_priority_watch_targets_.clear();
-  reconnect_watch_targets_.clear();
-  unwatch_watch_targets_.clear();
-  queued_watch_targets_.clear();
-  pending_watch_entries_.clear();
-  queued_unwatch_targets_.clear();
+  document_watch_targets_.Clear();
+  high_priority_watch_targets_.Clear();
+  reconnect_watch_targets_.Clear();
+  unwatch_watch_targets_.Clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
   in_flight_high_priority_targets_.clear();
@@ -554,13 +519,10 @@ void RemoteStore::CleanUpWatchStreamState() {
 
 void RemoteStore::OnWatchStreamOpen() {
   documents_ahead_of_query_ = 0;
-  document_watch_targets_.clear();
-  high_priority_watch_targets_.clear();
-  reconnect_watch_targets_.clear();
-  unwatch_watch_targets_.clear();
-  queued_watch_targets_.clear();
-  pending_watch_entries_.clear();
-  queued_unwatch_targets_.clear();
+  document_watch_targets_.Clear();
+  high_priority_watch_targets_.Clear();
+  reconnect_watch_targets_.Clear();
+  unwatch_watch_targets_.Clear();
   sent_watch_targets_.clear();
   in_flight_watch_targets_.clear();
   in_flight_high_priority_targets_.clear();
@@ -593,9 +555,7 @@ void RemoteStore::OnWatchStreamOpen() {
               return lhs > rhs;
             });
   for (TargetId target_id : target_ids) {
-    queued_watch_targets_.insert(target_id);
-    reconnect_watch_targets_.push_back(target_id);
-    RecordWatchQueueEntry(target_id, WatchLane::Reconnect);
+    reconnect_watch_targets_.Push(target_id);
   }
   DrainWatchTargetQueue();
 }
@@ -724,20 +684,9 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
               sent_watch_targets_.count(target_id) == 0) {
             release_if_complete(target_id);
             if (deferred_reattach_targets_.erase(target_id) > 0 &&
-                listen_targets_.count(target_id) > 0 &&
-                queued_watch_targets_.insert(target_id).second) {
-              auto found = listen_targets_.find(target_id);
-              const bool is_document =
-                  found != listen_targets_.end() &&
-                  !found->second.target_or_pipeline().IsPipeline() &&
-                  found->second.target_or_pipeline().target().IsDocumentQuery();
-              if (is_document) {
-                document_watch_targets_.push_back(target_id);
-              } else {
-                high_priority_watch_targets_.push_back(target_id);
-              }
+                listen_targets_.count(target_id) > 0) {
+              QueueForegroundWatch(target_id);
               release_watch_slots = true;
-              RecordWatchQueueEntry(target_id, WatchLane::Foreground);
             }
           }
         }
@@ -899,7 +848,7 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
 
     // Mark the query we send as being on behalf of an existence filter
     // mismatch, without retaining that in listen_targets_.
-    EnqueueWatchTarget(target_id, /*high_priority=*/true, purpose);
+    EnqueueWatchTarget(target_id, purpose);
   }
 
   // Finally handle remote event
@@ -912,7 +861,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
   bool released_slot = false;
   for (TargetId target_id : change.target_ids()) {
     const bool rejected_active_listen = sent_watch_targets_.erase(target_id) > 0;
-    queued_unwatch_targets_.erase(target_id);
+    unwatch_watch_targets_.Erase(target_id);
     if (pending_unwatch_counts_.erase(target_id)) {
       // This could be rejection of the old listen with its unwatch reply still
       // to come. Other IDs can continue using this stream.
@@ -946,7 +895,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
 
   for (TargetId target_id : change.target_ids()) {
     if (deferred_reattach_targets_.erase(target_id)) {
-      EnqueueWatchTarget(target_id, /*high_priority=*/true);
+      EnqueueWatchTarget(target_id);
     }
   }
   if (released_slot) {

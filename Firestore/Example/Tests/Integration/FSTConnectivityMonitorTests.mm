@@ -27,6 +27,7 @@ using firebase::firestore::remote::ConnectivityMonitor;
 using firebase::firestore::remote::ConnectivityMonitorApple;
 using firebase::firestore::util::AsyncQueue;
 using firebase::firestore::util::Executor;
+using firebase::firestore::util::TimerId;
 using NetworkStatus = ConnectivityMonitor::NetworkStatus;
 
 namespace {
@@ -39,10 +40,10 @@ std::shared_ptr<AsyncQueue> MakeWorkerQueue(const char* name) {
 // Helper: construct a monitor on its AsyncQueue, satisfying the lifecycle
 // invariant documented in connectivity_monitor_apple.h.
 std::unique_ptr<ConnectivityMonitorApple> MakeMonitorOnQueue(
-    const std::shared_ptr<AsyncQueue>& worker_queue) {
+    const std::shared_ptr<AsyncQueue>& worker_queue, bool start_path_monitor = true) {
   std::unique_ptr<ConnectivityMonitorApple> monitor;
-  worker_queue->EnqueueBlocking([&monitor, &worker_queue]() {
-    monitor = std::make_unique<ConnectivityMonitorApple>(worker_queue);
+  worker_queue->EnqueueBlocking([&]() {
+    monitor = std::make_unique<ConnectivityMonitorApple>(worker_queue, start_path_monitor);
   });
   return monitor;
 }
@@ -182,9 +183,64 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
   DestroyOnQueue(monitor, worker_queue);
 }
 
+- (void)testRepeatedPendingInterfaceUpdateKeepsOriginalDeadline {
+  auto queue = MakeWorkerQueue("test_debounce_deadline");
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  int callbacks = 0;
+  queue->EnqueueBlocking([&] {
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+    monitor->AddCallback([&](NetworkStatus status) {
+      XCTAssertTrue(status == NetworkStatus::AvailableViaCellular);
+      ++callbacks;
+    });
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::AvailableViaCellular);
+    // At equal deadlines the executor preserves FIFO order. A replacement
+    // debounce would fire after this sentinel.
+    queue->EnqueueAfterDelay(std::chrono::seconds(2), TimerId::RetryTransaction,
+                             [&] { XCTAssertEqual(callbacks, 1); });
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::AvailableViaCellular);
+  });
+  queue->RunScheduledOperationsUntil(TimerId::All);
+  XCTAssertEqual(callbacks, 1);
+  DestroyOnQueue(monitor, queue);
+}
+
 #pragma mark - Foreground notification (iOS / tvOS / visionOS)
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+
+- (void)testMonitorCreatedInBackgroundDefersOfflineCallbackUntilForeground {
+  auto queue = MakeWorkerQueue("test_created_in_background");
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  [center postNotificationName:UIApplicationDidEnterBackgroundNotification object:nil];
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  int callbacks = 0;
+  queue->EnqueueBlocking([&] {
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+    monitor->AddCallback([&](NetworkStatus status) {
+      XCTAssertTrue(status == NetworkStatus::Unavailable);
+      ++callbacks;
+    });
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::Unavailable);
+    XCTAssertEqual(callbacks, 0);
+  });
+
+  XCTestExpectation* foreground = [self expectationWithDescription:@"Foreground diagnostic"];
+  firebase::firestore::remote::SetConnectivityDiagnosticHandler(
+      ^(NSDictionary<NSString*, id>* event) {
+        if ([event[@"stage"] isEqual:@"foreground"]) {
+          XCTAssertEqualObjects(event[@"connectivity_callbacks_invoked"], @YES);
+          XCTAssertEqualObjects(event[@"action"], @"notify");
+          XCTAssertEqualObjects(event[@"status"], @"unavailable");
+          [foreground fulfill];
+        }
+      });
+  [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+  queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 1); });
+  [self waitForExpectations:@[ foreground ] timeout:2];
+  firebase::firestore::remote::SetConnectivityDiagnosticHandler(nil);
+  DestroyOnQueue(monitor, queue);
+}
 
 - (void)testForegroundNotificationWithoutBackgroundSkipsCallback {
   auto worker_queue = MakeWorkerQueue("test_foreground_without_bg_skips");

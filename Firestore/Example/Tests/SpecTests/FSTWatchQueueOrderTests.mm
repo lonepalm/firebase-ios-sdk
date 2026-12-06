@@ -68,6 +68,21 @@
   }
 }
 
+- (void)testCancellationUnlinksEntriesBehindALiveTargetWhileSlotsAreFull {
+  [self listen:"users/first"];
+  [self listen:"users/second"];
+  [self listen:"users/waiting"];
+  for (int i = 0; i < 20; ++i) {
+    [self listen:"users/reused"];
+    [self listen:"waitingQuery"];
+    XCTAssertEqual(_driver.queuedWatchTargetCount, 3u);
+    [self detach:"users/reused"];
+    [self detach:"waitingQuery"];
+    XCTAssertEqual(_driver.queuedWatchTargetCount, 1u);
+  }
+  XCTAssertEqual(_driver.watchStreamRequestCount, 2);
+}
+
 - (void)testReattachedDocumentWaitsBehindContinuouslyQueuedDocuments {
   auto first = [self listen:"users/first"];
   auto second = [self listen:"users/second"];
@@ -100,8 +115,11 @@
   [_driver enableNetwork];
   XCTAssertTrue([_driver activeTargets].count(newest));
   auto foreground = [self listen:"users/foreground"];
+  XCTAssertEqual(_driver.queuedWatchTargetCount, 2u);
   [self detach:"users/reused"];
+  XCTAssertEqual(_driver.queuedWatchTargetCount, 1u);
   XCTAssertEqual([self listen:"users/reused"], reused);
+  XCTAssertEqual(_driver.queuedWatchTargetCount, 2u);
 
   [self complete:newest];
   XCTAssertTrue([_driver activeTargets].count(oldest));

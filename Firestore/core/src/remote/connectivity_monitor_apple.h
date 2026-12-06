@@ -88,6 +88,11 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
     return current_status();
   }
 
+  void SimulatePathUpdateForTesting(NetworkStatus status) {
+    queue()->VerifyIsCurrentQueue();
+    HandlePathUpdate(status, 0, 0);
+  }
+
   // Test-only: rewind background entry timestamp to simulate a long background
   // without sleeping. Must be called on the AsyncQueue.
   void RewindBackgroundEntryForTesting(double seconds) {
@@ -138,8 +143,7 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
   dispatch_queue_t monitor_queue_ = nullptr;
   std::shared_ptr<State> state_;
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
-  id<NSObject> observer_ = nil;
-  id<NSObject> background_observer_ = nil;
+  void (^lifecycle_observer_)(BOOL, double) = nil;
 #endif
 };
 

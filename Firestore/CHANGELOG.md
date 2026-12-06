@@ -1,3 +1,10 @@
+# Unreleased
+
+- [fixed] The Retro fork now removes canceled watches from pacing queues immediately and
+  preserves network transition timing across monitor creation and repeated path updates.
+- [fixed] Corrected Retro snapshot callback timing, active listener paths, read attribution,
+  and offline, target reset, and backoff diagnostics.
+
 # 13.2.0
 - [feature] Pipeline Search is now Generally Available (GA). (#16945)
 - [feature] Added support for window functions in Pipelines, with the `addWindowFields`

@@ -10,9 +10,11 @@
 
 namespace firebase { namespace firestore { namespace remote {
 struct SnapshotDeliveryDiagnostic {
+  enum class Source { SnapshotCallback, ListenerDiagnosticHandler };
   uint64_t generation = 0;
   double ready_at = 0;
   double delivered_at = 0;
+  Source source = Source::SnapshotCallback;
 };
 #if defined(__APPLE__)
 uint64_t DiagnosticGeneration();

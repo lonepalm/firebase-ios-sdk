@@ -108,6 +108,7 @@ class MockWatchStream : public WatchStream {
   }
 
   void WatchQuery(const TargetData& query) override {
+    RecordWatchRequest(query.target_id());
     LOG_DEBUG("WatchQuery: %s: %s, %s", query.target_id(), query.target_or_pipeline().ToString(),
               query.resume_token().ToString());
 
@@ -124,6 +125,7 @@ class MockWatchStream : public WatchStream {
   }
 
   void UnwatchTargetId(model::TargetId target_id) override {
+    RecordUnwatchRequest(target_id);
     LOG_DEBUG("UnwatchTargetId: %s", target_id);
     active_targets_.erase(target_id);
     pending_unwatches_.insert(target_id);
@@ -155,6 +157,7 @@ class MockWatchStream : public WatchStream {
       }
     }
 
+    RecordWatchResponse(change, snap);
     callback_->OnWatchStreamChange(change, snap);
   }
 

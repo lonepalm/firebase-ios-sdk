@@ -308,7 +308,10 @@ NS_SWIFT_NAME(Firestore)
     (nullable void (^)(NSDictionary<NSString *, id> *properties))handler
     NS_SWIFT_NAME(retro_setConnectivityDiagnosticHandler(_:));
 
-/** Retro-only timing for the snapshot callback currently executing on this thread. */
+/**
+ * Retro-only timing for the snapshot callback currently executing on this thread.
+ * Installing a connectivity diagnostic handler enables timing in app snapshot callbacks.
+ */
 + (nullable NSDictionary<NSString *, NSNumber *> *)retro_currentSnapshotDeliveryDiagnostic
     NS_SWIFT_NAME(retro_currentSnapshotDeliveryDiagnostic());
 

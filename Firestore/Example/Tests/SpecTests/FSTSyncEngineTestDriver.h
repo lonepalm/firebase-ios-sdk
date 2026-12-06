@@ -258,6 +258,8 @@ typedef std::
  */
 @property(nonatomic, readonly) int watchStreamRequestCount;
 
+@property(nonatomic, readonly) size_t queuedWatchTargetCount;
+
 /**
  * Disables RemoteStore's network connection and shuts down all streams.
  */
