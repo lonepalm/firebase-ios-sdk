@@ -29,6 +29,7 @@
 #include "Firestore/core/src/model/database_id.h"
 #include "Firestore/core/src/remote/firebase_metadata_provider.h"
 #include "Firestore/core/src/remote/grpc_root_certificate_finder.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/filesystem.h"
 #include "Firestore/core/src/util/hard_assert.h"
 #include "Firestore/core/src/util/log.h"
@@ -305,7 +306,10 @@ std::shared_ptr<grpc::Channel> GrpcConnection::CreateChannel() const {
   // the OS will usually notify gRPC when a connection dies. But not always.
   // This acts as a failsafe.)
   args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 30 * 1000);
-  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10 * 1000);
+  const int keepalive_timeout_ms = GrpcKeepaliveTimeoutMs();
+  if (keepalive_timeout_ms > 0) {
+    args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, keepalive_timeout_ms);
+  }
 
   // Increase the max message size to 17MB, to support 16MB documents
   // + overhead.

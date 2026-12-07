@@ -395,6 +395,10 @@ NS_ASSUME_NONNULL_BEGIN
   return _datastore->watch_stream_request_count();
 }
 
+- (const std::vector<std::string> &)watchStreamEvents {
+  return _datastore->watch_stream_events();
+}
+
 - (size_t)queuedWatchTargetCount {
   size_t count;
   _workerQueue->EnqueueBlocking([&] { count = _remoteStore->QueuedWatchTargetCountForTesting(); });

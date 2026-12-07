@@ -121,12 +121,14 @@ class MockWatchStream : public WatchStream {
     }
 
     datastore_->IncrementWatchStreamRequests();
+    datastore_->RecordWatchStreamEvent("watch:" + std::to_string(query.target_id()));
     active_targets_[query.target_id()] = sentTargetData;
   }
 
   void UnwatchTargetId(model::TargetId target_id) override {
     RecordUnwatchRequest(target_id);
     LOG_DEBUG("UnwatchTargetId: %s", target_id);
+    datastore_->RecordWatchStreamEvent("unwatch:" + std::to_string(target_id));
     active_targets_.erase(target_id);
     pending_unwatches_.insert(target_id);
   }

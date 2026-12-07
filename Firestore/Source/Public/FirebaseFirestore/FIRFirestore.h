@@ -350,6 +350,30 @@ NS_SWIFT_NAME(Firestore)
                                      maxForeground:(NSInteger)maxForeground
     NS_SWIFT_NAME(retro_setWatchTargetPacing(maxReconnect:maxForeground:));
 
+/**
+ * Retro-only kill switch for watch-target pacing and prioritization (defaults to YES).
+ * Configure at app launch before initializing Firestore. When NO, watch/unwatch requests bypass
+ * pacing queues and match upstream behavior.
+ */
++ (void)retro_setWatchTargetPacingEnabled:(BOOL)enabled
+    NS_SWIFT_NAME(retro_setWatchTargetPacingEnabled(_:));
+
+/**
+ * Retro-only kill switch for background-gated foreground restarts and interface-switch debouncing
+ * (defaults to YES). Configure at app launch before initializing Firestore. When NO, connectivity
+ * handling matches upstream behavior.
+ */
++ (void)retro_setConnectivityHardeningEnabled:(BOOL)enabled
+    NS_SWIFT_NAME(retro_setConnectivityHardeningEnabled(_:));
+
+/**
+ * Retro-only gRPC keepalive timeout in milliseconds (defaults to 10000).
+ * Configure at app launch before initializing Firestore. Set to <= 0 to omit the channel arg and
+ * use gRPC's upstream default.
+ */
++ (void)retro_setGrpcKeepaliveTimeoutMs:(NSInteger)timeoutMs
+    NS_SWIFT_NAME(retro_setGrpcKeepaliveTimeoutMs(_:));
+
 #pragma mark - Network
 
 /**

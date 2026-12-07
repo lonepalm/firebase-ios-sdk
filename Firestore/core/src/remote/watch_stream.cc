@@ -71,17 +71,33 @@ struct WatchStream::Diagnostics {
   int last_error = 0;
   bool target_tracking_complete = false;
   std::map<TargetId, Target> targets;
+  // Mirrors WatchChangeAggregator pending add/remove ack counts per target ID
+  // so stale replies from a detached listen cannot acknowledge a replacement.
+  std::map<TargetId, int> pending_acks;
 };
 
 WatchStream::~WatchStream() { diagnostic_timer_.Cancel(); }
 
 WatchStream::Diagnostics* WatchStream::GetDiagnostics() {
   const auto generation = DiagnosticGeneration();
-  if (!generation) return nullptr;  // No clocks, allocation, target tracking or timers.
+  if (!generation) {
+    if (diagnostics_) {
+      diagnostic_timer_.Cancel();
+      diagnostics_.reset();
+    }
+    return nullptr;  // No clocks, allocation, target tracking or timers.
+  }
   if (!diagnostics_ || diagnostics_->generation != generation) {
     diagnostic_timer_.Cancel();
+    // Only preserve pending_acks across a direct handler replacement (+2);
+    // a disable/re-enable gap (+4 or more) may have missed wire replies.
+    std::map<TargetId, int> pending_acks;
+    if (diagnostics_ && diagnostics_->generation + 2 == generation) {
+      pending_acks = std::move(diagnostics_->pending_acks);
+    }
     diagnostics_.reset(new Diagnostics{});
     diagnostics_->generation = generation;
+    diagnostics_->pending_acks = std::move(pending_acks);
   }
   return diagnostics_.get();
 }
@@ -124,6 +140,7 @@ void WatchStream::RecordStreamDiagnostic(const char* stage, int error_code) {
     d->last_snapshot_at = 0;
     d->awaiting_snapshot = false;
     d->targets.clear();
+    d->pending_acks.clear();
     d->pending_count = 0;
     d->target_tracking_complete = true;
   }
@@ -212,6 +229,7 @@ WatchStream::WatchStream(
 
 void WatchStream::RecordWatchRequest(TargetId target_id) {
   if (auto* d = GetDiagnostics()) {
+    ++d->pending_acks[target_id];
     auto it = d->targets.find(target_id);
     if (it == d->targets.end() || it->second.current) ++d->pending_count;
     d->targets[target_id] = {DiagnosticNow(), false, false};
@@ -231,6 +249,7 @@ void WatchStream::WatchQuery(const TargetData& query) {
 
 void WatchStream::RecordUnwatchRequest(TargetId target_id) {
   if (auto* d = GetDiagnostics()) {
+    ++d->pending_acks[target_id];
     auto it = d->targets.find(target_id);
     if (it != d->targets.end()) {
       if (!it->second.current) --d->pending_count;
@@ -308,14 +327,25 @@ void WatchStream::RecordWatchResponse(const WatchChange& watch_change,
     bool became_current = false;
     if (watch_change.type() == WatchChange::Type::TargetChange) {
       const auto& change = static_cast<const WatchTargetChange&>(watch_change);
+      auto consume_pending_ack = [&](TargetId id) {
+        auto it = d->pending_acks.find(id);
+        if (it == d->pending_acks.end()) return true;
+        if (--it->second <= 0) {
+          d->pending_acks.erase(it);
+          return true;
+        }
+        return false;
+      };
       auto update = [&](Diagnostics::Target& target) {
         switch (change.state()) {
           case WatchTargetChangeState::Added: target.acknowledged = true; break;
           case WatchTargetChangeState::Current:
+            if (!target.acknowledged) break;
             d->awaiting_snapshot = true;
             if (!target.current) { --d->pending_count; became_current = true; }
             target.current = true; break;
           case WatchTargetChangeState::Reset:
+            if (!target.acknowledged) break;
             d->awaiting_snapshot = true;
             if (target.current) ++d->pending_count;
             target.current = false; target.sent_at = now; break;
@@ -324,9 +354,14 @@ void WatchStream::RecordWatchResponse(const WatchChange& watch_change,
       };
       if (change.target_ids().empty()) {
         if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
-          d->targets.clear(); d->pending_count = 0; d->awaiting_snapshot = false;
+          d->targets.clear(); d->pending_acks.clear();
+          d->pending_count = 0; d->awaiting_snapshot = false;
         } else {
           for (auto& entry : d->targets) {
+            if (change.state() == WatchTargetChangeState::Added &&
+                d->pending_acks.count(entry.first) > 0) {
+              continue;
+            }
             if (!entry.second.acknowledged &&
                 (change.state() == WatchTargetChangeState::Current ||
                  change.state() == WatchTargetChangeState::Reset)) {
@@ -337,16 +372,25 @@ void WatchStream::RecordWatchResponse(const WatchChange& watch_change,
         }
       } else {
         for (auto id : change.target_ids()) {
+          const bool ack_complete =
+              (change.state() == WatchTargetChangeState::Added ||
+               change.state() == WatchTargetChangeState::Removed)
+                  ? consume_pending_ack(id)
+                  : true;
           auto it = d->targets.find(id);
           if (it == d->targets.end()) continue;
           // A successful remove may acknowledge an earlier unwatch of a target
           // that has already been re-added (e.g. an existence-filter reset).
           if (change.state() == WatchTargetChangeState::Removed && !change.cause().ok()) {
+            d->pending_acks.erase(id);
             if (!it->second.current) --d->pending_count;
             d->targets.erase(it);
             if (d->targets.empty()) d->awaiting_snapshot = false;
+          } else if (change.state() == WatchTargetChangeState::Added) {
+            if (ack_complete) update(it->second);
+          } else {
+            update(it->second);
           }
-          else update(it->second);
         }
       }
     }
@@ -360,11 +404,23 @@ void WatchStream::RecordWatchResponse(const WatchChange& watch_change,
       d->responses_since_snapshot = 0;
       d->awaiting_snapshot = false;
     }
-    if (d->responses == 1) RecordStreamDiagnostic("first_response");
-    if (became_current && d->pending_count == 0)
+    const uint64_t expected_generation = d->generation;
+    const bool first_response = d->responses == 1;
+    const bool reached_targets_current =
+        became_current && d->pending_count == 0;
+    const bool reached_consistent_snapshot =
+        snapshot && (d->consistent_snapshots == 1 || finished_snapshot_wait);
+    if (first_response && DiagnosticGeneration() == expected_generation) {
+      RecordStreamDiagnostic("first_response");
+    }
+    if (reached_targets_current &&
+        DiagnosticGeneration() == expected_generation) {
       RecordStreamDiagnostic("targets_current");
-    if (snapshot && (d->consistent_snapshots == 1 || finished_snapshot_wait))
+    }
+    if (reached_consistent_snapshot &&
+        DiagnosticGeneration() == expected_generation) {
       RecordStreamDiagnostic("consistent_snapshot");
+    }
     ScheduleDiagnostic();
   }
 }

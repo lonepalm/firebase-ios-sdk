@@ -47,6 +47,12 @@ void SetWatchTargetPacingLimits(size_t max_reconnect_in_flight,
                                 size_t max_foreground_in_flight);
 size_t MaxReconnectInFlightWatchTargets();
 size_t MaxForegroundInFlightWatchTargets();
+void SetWatchTargetPacingEnabled(bool enabled);
+bool WatchTargetPacingEnabled();
+void SetConnectivityHardeningEnabled(bool enabled);
+bool ConnectivityHardeningEnabled();
+void SetGrpcKeepaliveTimeoutMs(int timeout_ms);
+int GrpcKeepaliveTimeoutMs();
 #else
 inline uint64_t DiagnosticGeneration() { return 0; }
 inline uint64_t ListenerDiagnosticGeneration() { return 0; }
@@ -71,6 +77,12 @@ inline bool SetCurrentListenOneShot(bool) { return false; }
 inline void SetWatchTargetPacingLimits(size_t, size_t) {}
 inline size_t MaxReconnectInFlightWatchTargets() { return 500; }
 inline size_t MaxForegroundInFlightWatchTargets() { return 500; }
+inline void SetWatchTargetPacingEnabled(bool) {}
+inline bool WatchTargetPacingEnabled() { return true; }
+inline void SetConnectivityHardeningEnabled(bool) {}
+inline bool ConnectivityHardeningEnabled() { return true; }
+inline void SetGrpcKeepaliveTimeoutMs(int) {}
+inline int GrpcKeepaliveTimeoutMs() { return 10 * 1000; }
 #endif
 // Restores the outer callback's context if client code invokes another listener synchronously.
 class ScopedSnapshotDeliveryDiagnostic {

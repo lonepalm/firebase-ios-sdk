@@ -457,6 +457,20 @@ NS_ASSUME_NONNULL_BEGIN
   firebase::firestore::remote::SetWatchTargetPacingLimits(reconnect, foreground);
 }
 
++ (void)retro_setWatchTargetPacingEnabled:(BOOL)enabled {
+  firebase::firestore::remote::SetWatchTargetPacingEnabled(enabled);
+}
+
++ (void)retro_setConnectivityHardeningEnabled:(BOOL)enabled {
+  firebase::firestore::remote::SetConnectivityHardeningEnabled(enabled);
+}
+
++ (void)retro_setGrpcKeepaliveTimeoutMs:(NSInteger)timeoutMs {
+  const int clamped =
+      timeoutMs <= 0 ? 0 : (timeoutMs > INT_MAX ? INT_MAX : static_cast<int>(timeoutMs));
+  firebase::firestore::remote::SetGrpcKeepaliveTimeoutMs(clamped);
+}
+
 - (void)useEmulatorWithHost:(NSString *)host port:(NSInteger)port {
   if (!host.length) {
     ThrowInvalidArgument("Host cannot be nil or empty.");

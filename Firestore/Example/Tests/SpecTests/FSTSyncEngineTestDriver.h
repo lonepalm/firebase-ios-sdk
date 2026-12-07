@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -259,6 +260,8 @@ typedef std::
 @property(nonatomic, readonly) int watchStreamRequestCount;
 
 @property(nonatomic, readonly) size_t queuedWatchTargetCount;
+
+- (const std::vector<std::string> &)watchStreamEvents;
 
 /**
  * Disables RemoteStore's network connection and shuts down all streams.

@@ -251,4 +251,254 @@ using remote::WatchTargetChangeState;
   [self send:WatchTargetChangeState::Current targets:{pending}];
   XCTAssertEqualObjects(emptyPaths, (@[ @"active", @"pending" ]));
 }
+
+- (void)testWatchTargetPacingDisabledMatchesUpstreamAndPreservesDiagnostics {
+  const bool previousEnabled = remote::WatchTargetPacingEnabled();
+  remote::SetWatchTargetPacingEnabled(false);
+  FSTSyncEngineTestDriver *unpaced = [[FSTSyncEngineTestDriver alloc]
+                initWithPersistence:local::MemoryPersistenceWithLruGcForTesting()
+                            eagerGC:NO
+                  convertToPipeline:NO
+                        initialUser:credentials::User::Unauthenticated()
+                  outstandingWrites:{}
+      maxConcurrentLimboResolutions:1];
+  @try {
+    [unpaced start];
+    NSMutableArray<NSString *> *readKinds = [NSMutableArray array];
+    remote::SetReadEventHandler(^(NSDictionary<NSString *, id> *event) {
+      [readKinds addObject:event[@"kind"]];
+    });
+
+    auto listen = [&](const std::string &path) {
+      return [unpaced addUserListenerWithQuery:core::Query(model::ResourcePath::FromString(path))
+                                       options:core::ListenOptions::DefaultOptions()];
+    };
+    auto t1 = listen("a");
+    auto t2 = listen("b");
+    auto t3 = listen("c");
+    auto t4 = listen("users/doc1");
+    // Even with (1, 1) pacing limits active in setUp, all 4 targets are sent immediately.
+    XCTAssertEqual(unpaced.watchStreamRequestCount, 4);
+    XCTAssertEqual(unpaced.queuedWatchTargetCount, 0u);
+    XCTAssertEqual([unpaced activeTargets].size(), 4u);
+    XCTAssertEqualObjects(readKinds, (@[
+                            @"listen_target_sent", @"listen_target_sent", @"listen_target_sent",
+                            @"listen_target_sent"
+                          ]));
+
+    // Broadcast Reset + Current still attributes listen_empty read events when unpaced.
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added,
+                                                          {t1, t2, t3, t4})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [readKinds removeAllObjects];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Reset, {})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {})
+                snapshotVersion:model::SnapshotVersion::None()];
+    XCTAssertEqual(readKinds.count, 4u);
+    for (NSString *kind in readKinds) {
+      XCTAssertEqualObjects(kind, @"listen_empty");
+    }
+
+    // Reconnect replays all active targets immediately with zero queuing.
+    [unpaced disableNetwork];
+    [unpaced enableNetwork];
+    XCTAssertEqual(unpaced.queuedWatchTargetCount, 0u);
+    XCTAssertEqual([unpaced activeTargets].size(), 4u);
+
+    // Existence-filter mismatch clears the resume token and immediately unwatch+rewatches.
+    const int beforeMismatch = unpaced.watchStreamRequestCount;
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added, {t1})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {t1})
+                snapshotVersion:model::SnapshotVersion::None()];
+    ByteString beforeToken("before-mismatch");
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                          beforeToken)
+                snapshotVersion:model::SnapshotVersion(Timestamp(1, 0))];
+    const size_t eventsBeforeMismatch = [unpaced watchStreamEvents].size();
+    [unpaced receiveWatchChange:remote::ExistenceFilterWatchChange(
+                                    remote::ExistenceFilter(1, absl::nullopt), t1)
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {})
+                snapshotVersion:model::SnapshotVersion(Timestamp(2, 0))];
+    XCTAssertEqual(unpaced.watchStreamRequestCount, beforeMismatch + 1);
+    XCTAssertEqual(unpaced.queuedWatchTargetCount, 0u);
+    const auto &events = [unpaced watchStreamEvents];
+    XCTAssertEqual(events.size(), eventsBeforeMismatch + 2u);
+    if (events.size() >= eventsBeforeMismatch + 2u) {
+      XCTAssertEqual(events[eventsBeforeMismatch], "unwatch:" + std::to_string(t1));
+      XCTAssertEqual(events[eventsBeforeMismatch + 1], "watch:" + std::to_string(t1));
+    }
+    const auto &targetsAfterMismatch = [unpaced activeTargets];
+    XCTAssertTrue(targetsAfterMismatch.count(t1));
+    if (targetsAfterMismatch.count(t1)) {
+      XCTAssertEqual(targetsAfterMismatch.at(t1).purpose(),
+                     local::QueryPurpose::ExistenceFilterMismatch);
+      XCTAssertTrue(targetsAfterMismatch.at(t1).resume_token().empty());
+    }
+
+    // Rejection delivers the error and cleans up the target immediately.
+    [unpaced receiveWatchChange:remote::WatchTargetChange(
+                                    WatchTargetChangeState::Removed, {t4},
+                                    Status(Error::kErrorPermissionDenied, "denied"))
+                snapshotVersion:model::SnapshotVersion::None()];
+    XCTAssertEqual([unpaced capturedEventsSinceLastCall].lastObject.error.code,
+                   static_cast<NSInteger>(Error::kErrorPermissionDenied));
+    XCTAssertFalse([unpaced activeTargets].count(t4));
+
+    // Detaching remaining targets unwatches them immediately.
+    [unpaced removeUserListenerWithQuery:core::Query(model::ResourcePath::FromString("a"))];
+    [unpaced removeUserListenerWithQuery:core::Query(model::ResourcePath::FromString("b"))];
+    [unpaced removeUserListenerWithQuery:core::Query(model::ResourcePath::FromString("c"))];
+    XCTAssertTrue([unpaced activeTargets].empty());
+    XCTAssertEqual(unpaced.queuedWatchTargetCount, 0u);
+  } @finally {
+    remote::SetReadEventHandler(nil);
+    [unpaced shutdown];
+    remote::SetWatchTargetPacingEnabled(previousEnabled);
+  }
+}
+
+- (void)testUnpacedReattachIgnoresStaleAddAndCurrentInReadAndStreamDiagnostics {
+  const bool previousEnabled = remote::WatchTargetPacingEnabled();
+  remote::SetWatchTargetPacingEnabled(false);
+  FSTSyncEngineTestDriver *unpaced = [[FSTSyncEngineTestDriver alloc]
+                initWithPersistence:local::MemoryPersistenceWithLruGcForTesting()
+                            eagerGC:NO
+                  convertToPipeline:NO
+                        initialUser:credentials::User::Unauthenticated()
+                  outstandingWrites:{}
+      maxConcurrentLimboResolutions:1];
+  @try {
+    [unpaced start];
+    NSMutableArray<NSString *> *readKinds = [NSMutableArray array];
+    remote::SetReadEventHandler(^(NSDictionary<NSString *, id> *event) {
+      [readKinds addObject:event[@"kind"]];
+    });
+    XCTestExpectation *progressSeen =
+        [self expectationWithDescription:@"Progress reports replacement awaiting CURRENT"];
+    XCTestExpectation *targetsCurrentSeen =
+        [self expectationWithDescription:@"Replacement reaches CURRENT"];
+    remote::SetConnectivityDiagnosticHandler(^(NSDictionary<NSString *, id> *event) {
+      if ([event[@"stage"] isEqual:@"progress"]) {
+        XCTAssertEqualObjects(event[@"unacknowledged_targets"], @0);
+        XCTAssertEqualObjects(event[@"pending_current_targets"], @1);
+        [progressSeen fulfill];
+      } else if ([event[@"stage"] isEqual:@"targets_current"]) {
+        XCTAssertEqualObjects(event[@"pending_current_targets"], @0);
+        [targetsCurrentSeen fulfill];
+      }
+    });
+
+    core::Query query(model::ResourcePath::FromString("reused"));
+    core::ListenOptions oneShot(false, false, true);
+    // Start a persistent listen, detach it, and immediately replace with a one-shot on the same ID.
+    auto first = [unpaced addUserListenerWithQuery:query
+                                           options:core::ListenOptions::DefaultOptions()];
+    [unpaced removeUserListenerWithQuery:query];
+    auto replacement = [unpaced addUserListenerWithQuery:query options:oneShot];
+    XCTAssertEqual(replacement, first);
+
+    // Deliver stale replies (including a document) from the detached persistent listen before its
+    // removal ack: document read must be attributed to the retired persistent listen, and stale
+    // ADDED/CURRENT must neither emit oneshot_empty nor mark the replacement current.
+    auto oldKey = model::DocumentKey::FromPathString("reused/old");
+    auto oldVersion = model::SnapshotVersion(Timestamp(1, 0));
+    auto oldDoc = model::MutableDocument::FoundDocument(oldKey, oldVersion, model::ObjectValue{});
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added, {first})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::DocumentWatchChange({first}, {}, oldKey, oldDoc)
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {first})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Removed, {first})
+                snapshotVersion:model::SnapshotVersion::None()];
+    XCTAssertEqualObjects(readKinds,
+                          (@[ @"listen_target_sent", @"oneshot_target_sent", @"listen_doc" ]));
+
+    // Replacement is acknowledged, but has not received CURRENT yet: progress must still show 1.
+    [unpaced
+        receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added, {replacement})
+           snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced runTimer:firebase::firestore::util::TimerId::ListenStreamDiagnostic];
+    [self waitForExpectations:@[ progressSeen ] timeout:2];
+
+    // Replacement receives a document and reaches CURRENT: attributed as oneshot_doc, no empty.
+    auto key = model::DocumentKey::FromPathString("reused/doc");
+    auto version = model::SnapshotVersion(Timestamp(2, 0));
+    auto doc = model::MutableDocument::FoundDocument(key, version, model::ObjectValue{});
+    [unpaced receiveWatchChange:remote::DocumentWatchChange({replacement}, {}, key, doc)
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced
+        receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {replacement})
+           snapshotVersion:model::SnapshotVersion::None()];
+    [self waitForExpectations:@[ targetsCurrentSeen ] timeout:2];
+    XCTAssertEqualObjects(
+        readKinds,
+        (@[ @"listen_target_sent", @"oneshot_target_sent", @"listen_doc", @"oneshot_doc" ]));
+
+    [unpaced removeUserListenerWithQuery:query];
+  } @finally {
+    remote::SetConnectivityDiagnosticHandler(nil);
+    remote::SetReadEventHandler(nil);
+    [unpaced shutdown];
+    remote::SetWatchTargetPacingEnabled(previousEnabled);
+  }
+}
+
+- (void)testDisablingAndReenablingDiagnosticsResetsStalePendingAckCounts {
+  const bool previousEnabled = remote::WatchTargetPacingEnabled();
+  remote::SetWatchTargetPacingEnabled(false);
+  FSTSyncEngineTestDriver *unpaced = [[FSTSyncEngineTestDriver alloc]
+                initWithPersistence:local::MemoryPersistenceWithLruGcForTesting()
+                            eagerGC:NO
+                  convertToPipeline:NO
+                        initialUser:credentials::User::Unauthenticated()
+                  outstandingWrites:{}
+      maxConcurrentLimboResolutions:1];
+  @try {
+    [unpaced start];
+    remote::SetConnectivityDiagnosticHandler(^(NSDictionary<NSString *, id> *){
+    });
+
+    core::Query query(model::ResourcePath::FromString("reusedAfterToggle"));
+    auto first = [unpaced addUserListenerWithQuery:query
+                                           options:core::ListenOptions::DefaultOptions()];
+    // Disable diagnostics before ADDED arrives so WatchStream misses the reply, then detach.
+    remote::SetConnectivityDiagnosticHandler(nil);
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added, {first})
+                snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced removeUserListenerWithQuery:query];
+    [unpaced receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Removed, {first})
+                snapshotVersion:model::SnapshotVersion::None()];
+
+    // Re-enable diagnostics and reattach the same target ID: its ADDED + CURRENT must complete.
+    XCTestExpectation *targetsCurrentSeen =
+        [self expectationWithDescription:@"Reattached target reaches CURRENT"];
+    remote::SetConnectivityDiagnosticHandler(^(NSDictionary<NSString *, id> *event) {
+      if ([event[@"stage"] isEqual:@"targets_current"]) {
+        XCTAssertEqualObjects(event[@"pending_current_targets"], @0);
+        [targetsCurrentSeen fulfill];
+      }
+    });
+    auto replacement = [unpaced addUserListenerWithQuery:query
+                                                 options:core::ListenOptions::DefaultOptions()];
+    XCTAssertEqual(replacement, first);
+    [unpaced
+        receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Added, {replacement})
+           snapshotVersion:model::SnapshotVersion::None()];
+    [unpaced
+        receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::Current, {replacement})
+           snapshotVersion:model::SnapshotVersion::None()];
+    [self waitForExpectations:@[ targetsCurrentSeen ] timeout:2];
+    [unpaced removeUserListenerWithQuery:query];
+  } @finally {
+    remote::SetConnectivityDiagnosticHandler(nil);
+    [unpaced shutdown];
+    remote::SetWatchTargetPacingEnabled(previousEnabled);
+  }
+}
 @end
