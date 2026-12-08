@@ -369,6 +369,9 @@ bool SetCurrentListenOneShot(bool value) {
 
 std::atomic<size_t> max_reconnect_in_flight_watch_targets{500};
 std::atomic<size_t> max_foreground_in_flight_watch_targets{500};
+std::atomic<bool> watch_target_pacing_enabled{true};
+std::atomic<bool> connectivity_hardening_enabled{true};
+std::atomic<int> grpc_keepalive_timeout_ms{10 * 1000};
 
 void SetWatchTargetPacingLimits(size_t max_reconnect_in_flight,
                                 size_t max_foreground_in_flight) {
@@ -388,6 +391,31 @@ size_t MaxReconnectInFlightWatchTargets() {
 
 size_t MaxForegroundInFlightWatchTargets() {
   return max_foreground_in_flight_watch_targets.load(std::memory_order_acquire);
+}
+
+void SetWatchTargetPacingEnabled(bool enabled) {
+  watch_target_pacing_enabled.store(enabled, std::memory_order_release);
+}
+
+bool WatchTargetPacingEnabled() {
+  return watch_target_pacing_enabled.load(std::memory_order_acquire);
+}
+
+void SetConnectivityHardeningEnabled(bool enabled) {
+  connectivity_hardening_enabled.store(enabled, std::memory_order_release);
+}
+
+bool ConnectivityHardeningEnabled() {
+  return connectivity_hardening_enabled.load(std::memory_order_acquire);
+}
+
+void SetGrpcKeepaliveTimeoutMs(int timeout_ms) {
+  grpc_keepalive_timeout_ms.store(timeout_ms > 0 ? timeout_ms : 0,
+                                  std::memory_order_release);
+}
+
+int GrpcKeepaliveTimeoutMs() {
+  return grpc_keepalive_timeout_ms.load(std::memory_order_acquire);
 }
 
 void ConnectivityMonitorApple::RecordDiagnostic(
@@ -456,6 +484,10 @@ void ConnectivityMonitorApple::HandlePathUpdate(
   if (!previous_status.has_value()) {
     SetInitialStatus(status);
     action = @"initialize";
+  } else if (!connectivity_hardening_enabled_) {
+    notified = (status != previous_status.value());
+    MaybeInvokeCallbacks(status);
+    action = notified ? @"notify" : @"unchanged";
   } else if (in_background_) {
     path_debounce_timer_.Cancel();
     if (status != previous_status.value()) {
@@ -519,6 +551,7 @@ void ConnectivityMonitorApple::HandlePathUpdate(
 }
 
 void ConnectivityMonitorApple::HandleDidEnterBackground(double backgrounded_at) {
+  if (!connectivity_hardening_enabled_) return;
   in_background_ = true;
   background_entered_at_ = backgrounded_at;
   path_debounce_timer_.Cancel();
@@ -529,8 +562,28 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
     uint64_t generation, double observed_at, double foregrounded_at) {
   const bool record = (generation & 1) && generation == diagnostic_generation.load();
   const double processed_at = record ? [NSProcessInfo processInfo].systemUptime : 0;
-  const bool was_in_background = in_background_;
   const auto previous_status = current_status();
+
+  if (!connectivity_hardening_enabled_) {
+    bool notify = false;
+    NSString* action = @"skip_unknown";
+    if (!previous_status.has_value()) {
+      action = @"skip_unknown";
+    } else if (previous_status.value() == NetworkStatus::Unavailable) {
+      action = @"skip_unavailable";
+    } else {
+      InvokeCallbacks(previous_status.value());
+      notify = true;
+      action = @"notify";
+    }
+    if (record) {
+      RecordDiagnostic(generation, observed_at, processed_at, true, previous_status,
+                       notify, action);
+    }
+    return;
+  }
+
+  const bool was_in_background = in_background_;
 
   if (!was_in_background) {
     // Preserve any active foreground interface-switch debounce timer when there
@@ -584,7 +637,9 @@ void ConnectivityMonitorApple::HandleWillEnterForeground(
 ConnectivityMonitorApple::ConnectivityMonitorApple(
     const std::shared_ptr<AsyncQueue>& worker_queue,
     bool start_path_monitor)
-    : ConnectivityMonitor{worker_queue}, state_{std::make_shared<State>()} {
+    : ConnectivityMonitor{worker_queue},
+      connectivity_hardening_enabled_{ConnectivityHardeningEnabled()},
+      state_{std::make_shared<State>()} {
   HARD_ASSERT(this->queue()->IsCurrentQueue(),
               "ConnectivityMonitorApple must be constructed on its AsyncQueue. "
               "See class comment for why.");
@@ -611,7 +666,11 @@ ConnectivityMonitorApple::ConnectivityMonitorApple(
   };
   [FSTConnectivityLifecycle addObserver:lifecycle_observer_
                         backgroundSince:&background_entered_at_];
-  in_background_ = background_entered_at_ != 0;
+  if (connectivity_hardening_enabled_) {
+    in_background_ = background_entered_at_ != 0;
+  } else {
+    background_entered_at_ = 0;
+  }
 #endif
 
   if (start_path_monitor) {

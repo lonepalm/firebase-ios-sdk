@@ -20,6 +20,7 @@
 #include <memory>
 
 #include "Firestore/core/src/remote/connectivity_monitor_apple.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/async_queue.h"
 #include "Firestore/core/src/util/executor.h"
 
@@ -205,6 +206,29 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
   DestroyOnQueue(monitor, queue);
 }
 
+- (void)testConnectivityHardeningDisabledNotifiesImmediatelyOnInterfaceSwitch {
+  const bool previousEnabled = firebase::firestore::remote::ConnectivityHardeningEnabled();
+  firebase::firestore::remote::SetConnectivityHardeningEnabled(false);
+  auto queue = MakeWorkerQueue("test_hardening_disabled_interface");
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  @try {
+    int callbacks = 0;
+    queue->EnqueueBlocking([&] {
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      monitor->AddCallback([&](NetworkStatus status) {
+        XCTAssertTrue(status == NetworkStatus::AvailableViaCellular);
+        ++callbacks;
+      });
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::AvailableViaCellular);
+      // Without hardening, Wi-Fi -> cellular fires immediately without the 2s debounce.
+      XCTAssertEqual(callbacks, 1);
+    });
+  } @finally {
+    DestroyOnQueue(monitor, queue);
+    firebase::firestore::remote::SetConnectivityHardeningEnabled(previousEnabled);
+  }
+}
+
 #pragma mark - Foreground notification (iOS / tvOS / visionOS)
 
 #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
@@ -240,6 +264,46 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
   [self waitForExpectations:@[ foreground ] timeout:2];
   firebase::firestore::remote::SetConnectivityDiagnosticHandler(nil);
   DestroyOnQueue(monitor, queue);
+}
+
+- (void)testConnectivityHardeningDisabledAlwaysNotifiesOnForegroundAndBackgroundPathChange {
+  const bool previousEnabled = firebase::firestore::remote::ConnectivityHardeningEnabled();
+  firebase::firestore::remote::SetConnectivityHardeningEnabled(false);
+  auto queue = MakeWorkerQueue("test_hardening_disabled_foreground");
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  @try {
+    int callbacks = 0;
+    queue->EnqueueBlocking([&] {
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      monitor->AddCallback([&](NetworkStatus) { ++callbacks; });
+    });
+
+    NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+    XCTestExpectation* foreground = [self expectationWithDescription:@"Foreground diagnostic"];
+    firebase::firestore::remote::SetConnectivityDiagnosticHandler(
+        ^(NSDictionary<NSString*, id>* event) {
+          if ([event[@"stage"] isEqual:@"foreground"]) {
+            XCTAssertEqualObjects(event[@"connectivity_callbacks_invoked"], @YES);
+            XCTAssertEqualObjects(event[@"action"], @"notify");
+            [foreground fulfill];
+          }
+        });
+
+    // Even with a short (< 15s) background interval, upstream behavior notifies on foreground
+    // and does not defer path updates during background.
+    [center postNotificationName:UIApplicationDidEnterBackgroundNotification object:nil];
+    queue->EnqueueBlocking([&] {
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::AvailableViaCellular);
+      XCTAssertEqual(callbacks, 1);
+    });
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 2); });
+    [self waitForExpectations:@[ foreground ] timeout:2];
+  } @finally {
+    firebase::firestore::remote::SetConnectivityDiagnosticHandler(nil);
+    DestroyOnQueue(monitor, queue);
+    firebase::firestore::remote::SetConnectivityHardeningEnabled(previousEnabled);
+  }
 }
 
 - (void)testForegroundNotificationWithoutBackgroundSkipsCallback {

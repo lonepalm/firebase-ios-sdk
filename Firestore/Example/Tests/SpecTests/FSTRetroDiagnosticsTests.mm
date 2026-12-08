@@ -169,4 +169,19 @@ class NoOpWatchCallback : public remote::WatchStreamCallback {
   second->UnregisterTracking();
   XCTAssertFalse([remote::ActiveListenerPaths()[@"query"] containsObject:@"inventory"]);
 }
+
+- (void)testGrpcKeepaliveTimeoutFlagConfiguration {
+  const int previousTimeout = remote::GrpcKeepaliveTimeoutMs();
+  @try {
+    XCTAssertEqual(previousTimeout, 10 * 1000);
+    remote::SetGrpcKeepaliveTimeoutMs(0);
+    XCTAssertEqual(remote::GrpcKeepaliveTimeoutMs(), 0);
+    remote::SetGrpcKeepaliveTimeoutMs(-500);
+    XCTAssertEqual(remote::GrpcKeepaliveTimeoutMs(), 0);
+    remote::SetGrpcKeepaliveTimeoutMs(15 * 1000);
+    XCTAssertEqual(remote::GrpcKeepaliveTimeoutMs(), 15 * 1000);
+  } @finally {
+    remote::SetGrpcKeepaliveTimeoutMs(previousTimeout);
+  }
+}
 @end

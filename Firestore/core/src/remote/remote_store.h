@@ -316,6 +316,7 @@ class RemoteStore : public TargetMetadataProvider,
 
   // Retro-only watch target pacing state (confined to the Firestore worker
   // queue; reset whenever the watch stream is torn down except listen order).
+  const bool watch_target_pacing_enabled_ = true;
   uint64_t next_watch_listen_order_ = 0;
   std::unordered_map<model::TargetId, uint64_t> watch_listen_order_;
   size_t documents_ahead_of_query_ = 0;
@@ -366,6 +367,42 @@ class RemoteStore : public TargetMetadataProvider,
   std::unordered_map<model::TargetId, bool> watch_target_received_doc_;
   std::unordered_set<model::TargetId> watch_targets_awaiting_current_;
   std::unordered_set<model::TargetId> one_shot_watch_targets_;
+  struct RetiredWatchAttribution {
+    bool is_one_shot = false;
+    bool is_document = false;
+  };
+  // Inline first slot avoids a 4 KiB libc++ std::deque block per retiring ID.
+  struct RetiredWatchQueue {
+    RetiredWatchAttribution first;
+    bool has_first = false;
+    std::vector<RetiredWatchAttribution> overflow;
+
+    bool empty() const {
+      return !has_first;
+    }
+    RetiredWatchAttribution front() const {
+      return first;
+    }
+    void push_back(RetiredWatchAttribution value) {
+      if (!has_first) {
+        first = value;
+        has_first = true;
+      } else {
+        overflow.push_back(value);
+      }
+    }
+    void pop_front() {
+      if (!has_first) return;
+      if (overflow.empty()) {
+        has_first = false;
+      } else {
+        first = overflow.front();
+        overflow.erase(overflow.begin());
+      }
+    }
+  };
+  std::unordered_map<model::TargetId, RetiredWatchQueue>
+      retired_watch_attribution_;
 
   /**
    * A list of up to `kMaxPendingWrites` writes that we have fetched from the

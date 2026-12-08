@@ -17,6 +17,7 @@
 #import <Foundation/Foundation.h>
 
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +66,12 @@ class MockDatastore : public Datastore {
   void IncrementWatchStreamRequests() {
     ++watch_stream_request_count_;
   }
+  void RecordWatchStreamEvent(std::string event) {
+    watch_stream_events_.push_back(std::move(event));
+  }
+  const std::vector<std::string>& watch_stream_events() const {
+    return watch_stream_events_;
+  }
   void IncrementWriteStreamRequests() {
     ++write_stream_request_count_;
   }
@@ -105,6 +112,7 @@ class MockDatastore : public Datastore {
 
   int watch_stream_request_count_ = 0;
   int write_stream_request_count_ = 0;
+  std::vector<std::string> watch_stream_events_;
 };
 
 }  // namespace remote

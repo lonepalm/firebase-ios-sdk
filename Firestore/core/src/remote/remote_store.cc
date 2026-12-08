@@ -91,7 +91,8 @@ RemoteStore::RemoteStore(
     : local_store_{local_store},
       datastore_{std::move(datastore)},
       online_state_tracker_{worker_queue, std::move(online_state_handler)},
-      connectivity_monitor_{NOT_NULL(connectivity_monitor)} {
+      connectivity_monitor_{NOT_NULL(connectivity_monitor)},
+      watch_target_pacing_enabled_{WatchTargetPacingEnabled()} {
   datastore_->Start();
 
   // Create streams (but note they're not started yet)
@@ -183,7 +184,9 @@ void RemoteStore::Listen(TargetData target_data) {
 
   // Mark this as something the client is currently listening for.
   listen_targets_[target_key] = std::move(target_data);
-  watch_listen_order_[target_key] = ++next_watch_listen_order_;
+  if (watch_target_pacing_enabled_) {
+    watch_listen_order_[target_key] = ++next_watch_listen_order_;
+  }
   if (IsCurrentListenOneShot()) {
     one_shot_watch_targets_.insert(target_key);
   }
@@ -192,49 +195,67 @@ void RemoteStore::Listen(TargetData target_data) {
     // The listen will be sent in `OnWatchStreamOpen`
     StartWatchStream();
   } else if (watch_stream_->IsOpen()) {
-    // Cancel any armed idle-shutdown timer immediately, even if this target
-    // must wait behind the pacing budget before WatchQuery() is written.
-    watch_stream_->CancelIdleCheck();
-    EnqueueWatchTarget(target_key);
+    if (!watch_target_pacing_enabled_) {
+      SendWatchRequest(listen_targets_[target_key]);
+    } else {
+      // Cancel any armed idle-shutdown timer immediately, even if this target
+      // must wait behind the pacing budget before WatchQuery() is written.
+      watch_stream_->CancelIdleCheck();
+      EnqueueWatchTarget(target_key);
+    }
   }
 }
 
 void RemoteStore::StopListening(TargetId target_id) {
-  size_t num_erased = listen_targets_.erase(target_id);
-  HARD_ASSERT(num_erased == 1,
+  auto found = listen_targets_.find(target_id);
+  HARD_ASSERT(found != listen_targets_.end(),
               "StopListening: target not currently watched: %s", target_id);
+  const bool was_document =
+      !found->second.target_or_pipeline().IsPipeline() &&
+      found->second.target_or_pipeline().target().IsDocumentQuery();
+  listen_targets_.erase(found);
 
-  watch_listen_order_.erase(target_id);
-  document_watch_targets_.Erase(target_id);
-  high_priority_watch_targets_.Erase(target_id);
-  reconnect_watch_targets_.Erase(target_id);
-  deferred_reattach_targets_.erase(target_id);
-  watch_purpose_overrides_.erase(target_id);
   if (!watch_target_is_cold_.empty()) {
     watch_target_is_cold_.erase(target_id);
     watch_target_received_doc_.erase(target_id);
     watch_targets_awaiting_current_.erase(target_id);
   }
-  if (!one_shot_watch_targets_.empty()) {
-    one_shot_watch_targets_.erase(target_id);
-  }
-  const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
-  acknowledged_watch_targets_.erase(target_id);
+  const bool was_one_shot = one_shot_watch_targets_.erase(target_id) > 0;
 
-  // The watch stream might not be started if we're in a disconnected state.
-  // Pace removals for established targets through the background lane so a
-  // burst of detaches cannot exhaust the pacing budget and starve foreground
-  // listens; targets already in-flight reuse their existing slot immediately.
-  if (watch_stream_->IsOpen()) {
-    if (was_sent) {
-      EnqueueUnwatchTarget(target_id);
+  if (!watch_target_pacing_enabled_) {
+    // The watch stream might not be started if we're in a disconnected state.
+    if (watch_stream_->IsOpen()) {
+      retired_watch_attribution_[target_id].push_back(
+          {was_one_shot, was_document});
+      SendUnwatchRequest(target_id);
     }
   } else {
-    unwatch_watch_targets_.Erase(target_id);
-    in_flight_watch_targets_.erase(target_id);
-    in_flight_high_priority_targets_.erase(target_id);
-    in_flight_reconnect_targets_.erase(target_id);
-    pending_unwatch_counts_.erase(target_id);
+    watch_listen_order_.erase(target_id);
+    document_watch_targets_.Erase(target_id);
+    high_priority_watch_targets_.Erase(target_id);
+    reconnect_watch_targets_.Erase(target_id);
+    deferred_reattach_targets_.erase(target_id);
+    watch_purpose_overrides_.erase(target_id);
+    const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
+    acknowledged_watch_targets_.erase(target_id);
+
+    // The watch stream might not be started if we're in a disconnected state.
+    // Pace removals for established targets through the background lane so a
+    // burst of detaches cannot exhaust the pacing budget and starve foreground
+    // listens; targets already in-flight reuse their existing slot immediately.
+    if (watch_stream_->IsOpen()) {
+      if (was_sent) {
+        retired_watch_attribution_[target_id].push_back(
+            {was_one_shot, was_document});
+        EnqueueUnwatchTarget(target_id);
+      }
+    } else {
+      unwatch_watch_targets_.Erase(target_id);
+      in_flight_watch_targets_.erase(target_id);
+      in_flight_high_priority_targets_.erase(target_id);
+      in_flight_reconnect_targets_.erase(target_id);
+      pending_unwatch_counts_.erase(target_id);
+    }
   }
   if (listen_targets_.empty()) {
     if (watch_stream_->IsOpen()) {
@@ -292,8 +313,10 @@ void RemoteStore::SendUnwatchRequest(TargetId target_id) {
   // from watch so we wait for the removal on the server before we process any
   // messages from this target.
   watch_change_aggregator_->RecordPendingTargetRequest(target_id);
-  pending_unwatch_counts_[target_id] += 1;
-  in_flight_watch_targets_.insert(target_id);
+  if (watch_target_pacing_enabled_) {
+    pending_unwatch_counts_[target_id] += 1;
+    in_flight_watch_targets_.insert(target_id);
+  }
   watch_stream_->UnwatchTargetId(target_id);
 }
 
@@ -515,6 +538,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
+  retired_watch_attribution_.clear();
 }
 
 void RemoteStore::OnWatchStreamOpen() {
@@ -536,6 +560,14 @@ void RemoteStore::OnWatchStreamOpen() {
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
+  retired_watch_attribution_.clear();
+
+  if (!watch_target_pacing_enabled_) {
+    for (const auto& kv : listen_targets_) {
+      SendWatchRequest(kv.second);
+    }
+    return;
+  }
 
   // Restore existing watches most-recently-attached first through the paced
   // queue (using attachment order rather than TargetId since LevelDB reuses
@@ -604,6 +636,9 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
     } else {
       watch_change_aggregator_->HandleTargetChange(watch_target_change);
       auto finish_current_target = [&](TargetId target_id) {
+        if (!watch_change_aggregator_->IsActiveTarget(target_id)) {
+          return;
+        }
         watch_targets_awaiting_current_.erase(target_id);
         auto cold_it = watch_target_is_cold_.find(target_id);
         if (cold_it == watch_target_is_cold_.end()) {
@@ -626,6 +661,9 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         }
       };
       auto release_if_complete = [&](TargetId target_id) {
+        if (!watch_target_pacing_enabled_) {
+          return;
+        }
         acknowledged_watch_targets_.erase(target_id);
         if (pending_unwatch_counts_.count(target_id) > 0) {
           return;
@@ -639,11 +677,13 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
       if (watch_target_change.state() == WatchTargetChangeState::Added) {
         const bool tracking = ReadTrackingEnabled();
         for (TargetId target_id : watch_target_change.target_ids()) {
-          if (in_flight_watch_targets_.count(target_id) > 0 &&
+          if (watch_target_pacing_enabled_ &&
+              in_flight_watch_targets_.count(target_id) > 0 &&
               pending_unwatch_counts_.count(target_id) == 0) {
             acknowledged_watch_targets_.insert(target_id);
           }
-          if (tracking && watch_target_is_cold_.count(target_id) > 0) {
+          if (tracking && watch_target_is_cold_.count(target_id) > 0 &&
+              watch_change_aggregator_->IsActiveTarget(target_id)) {
             watch_targets_awaiting_current_.insert(target_id);
           }
         }
@@ -656,8 +696,14 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             watch_targets_awaiting_current_.insert(target_id);
           };
           if (watch_target_change.target_ids().empty()) {
-            for (TargetId target_id : sent_watch_targets_) {
-              mark_reset_cold(target_id);
+            if (watch_target_pacing_enabled_) {
+              for (TargetId target_id : sent_watch_targets_) {
+                mark_reset_cold(target_id);
+              }
+            } else {
+              for (const auto& kv : listen_targets_) {
+                mark_reset_cold(kv.first);
+              }
             }
           } else {
             for (TargetId target_id : watch_target_change.target_ids()) {
@@ -668,6 +714,16 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
       } else if (watch_target_change.state() ==
                  WatchTargetChangeState::Removed) {
         for (TargetId target_id : watch_target_change.target_ids()) {
+          auto retired_it = retired_watch_attribution_.find(target_id);
+          if (retired_it != retired_watch_attribution_.end()) {
+            retired_it->second.pop_front();
+            if (retired_it->second.empty()) {
+              retired_watch_attribution_.erase(retired_it);
+            }
+          }
+          if (!watch_target_pacing_enabled_) {
+            continue;
+          }
           if (ambiguous_unwatch_targets_.erase(target_id)) {
             // The old unwatch has now replied. Its target state was already
             // removed on rejection, so discard the aggregator's unmatched ACK.
@@ -726,25 +782,35 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
                !found->second.target_or_pipeline().IsPipeline() &&
                found->second.target_or_pipeline().target().IsDocumentQuery();
       };
+      auto target_attribution = [&](TargetId target_id) -> RetiredWatchAttribution {
+        auto retired_it = retired_watch_attribution_.find(target_id);
+        if (retired_it != retired_watch_attribution_.end() &&
+            !retired_it->second.empty()) {
+          return retired_it->second.front();
+        }
+        return {one_shot_watch_targets_.count(target_id) > 0,
+                is_doc_target(target_id)};
+      };
       if (doc_change.new_document().has_value()) {
         if (doc_change.new_document()->is_found_document() &&
             (!doc_change.updated_target_ids().empty() ||
              !doc_change.removed_target_ids().empty())) {
           std::string doc_path = doc_change.document_key().ToString();
           for (TargetId target_id : doc_change.updated_target_ids()) {
-            if (watch_target_is_cold_.count(target_id) > 0) {
+            if (watch_target_is_cold_.count(target_id) > 0 &&
+                watch_change_aggregator_->IsActiveTarget(target_id)) {
               watch_target_received_doc_[target_id] = true;
             }
-            const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
-            EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc", doc_path,
-                          1, is_doc_target(target_id), false);
+            const auto attr = target_attribution(target_id);
+            EmitReadEvent(attr.is_one_shot ? "oneshot_doc" : "listen_doc",
+                          doc_path, 1, attr.is_document, false);
           }
           // A found document removed from a filtered query (updated out of the
           // result set) is billed as a read by Firestore.
           for (TargetId target_id : doc_change.removed_target_ids()) {
-            const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
-            EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc", doc_path,
-                          1, is_doc_target(target_id), false);
+            const auto attr = target_attribution(target_id);
+            EmitReadEvent(attr.is_one_shot ? "oneshot_doc" : "listen_doc",
+                          doc_path, 1, attr.is_document, false);
           }
         }
         // DocumentDelete (is_no_document) is not billed as a read.
@@ -753,10 +819,10 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         // distinguish an update-out-of-query (billed) from a delete (unbilled).
         std::string doc_path = doc_change.document_key().ToString();
         for (TargetId target_id : doc_change.removed_target_ids()) {
-          const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
-          EmitReadEvent(is_one_shot ? "oneshot_removed_ambiguous"
-                                    : "listen_removed_ambiguous",
-                        doc_path, 1, is_doc_target(target_id), false);
+          const auto attr = target_attribution(target_id);
+          EmitReadEvent(attr.is_one_shot ? "oneshot_removed_ambiguous"
+                                         : "listen_removed_ambiguous",
+                        doc_path, 1, attr.is_document, false);
         }
       }
     }
@@ -828,16 +894,40 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
                    target_data.sequence_number(), target_data.purpose());
     listen_targets_[target_id] = target_data;
 
-    // Cause a hard reset by unwatching and rewatching via the high-priority
-    // queue, deliberately omitting the resume token so we get a full update.
-    const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
-    acknowledged_watch_targets_.erase(target_id);
     if (!watch_target_is_cold_.empty()) {
       watch_target_is_cold_.erase(target_id);
       watch_target_received_doc_.erase(target_id);
       watch_targets_awaiting_current_.erase(target_id);
     }
+    const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
+    const bool is_document =
+        !target_data.target_or_pipeline().IsPipeline() &&
+        target_data.target_or_pipeline().target().IsDocumentQuery();
+
+    if (!watch_target_pacing_enabled_) {
+      // Cause a hard reset by unwatching and rewatching immediately, but
+      // deliberately don't send a resume token so that we get a full update.
+      retired_watch_attribution_[target_id].push_back(
+          {is_one_shot, is_document});
+      SendUnwatchRequest(target_id);
+
+      // Mark the query we send as being on behalf of an existence filter
+      // mismatch, but don't actually retain that in listen_targets_. This
+      // ensures that we flag the first re-listen this way without impacting
+      // future listens of this target (that might happen e.g. on reconnect).
+      TargetData request_target_data(target_data.target_or_pipeline(), target_id,
+                                     target_data.sequence_number(), purpose);
+      SendWatchRequest(request_target_data);
+      continue;
+    }
+
+    // Cause a hard reset by unwatching and rewatching via the high-priority
+    // queue, deliberately omitting the resume token so we get a full update.
+    const bool was_sent = sent_watch_targets_.erase(target_id) > 0;
+    acknowledged_watch_targets_.erase(target_id);
     if (was_sent) {
+      retired_watch_attribution_[target_id].push_back(
+          {is_one_shot, is_document});
       EnqueueUnwatchTarget(target_id);
     } else if (pending_unwatch_counts_.count(target_id) == 0) {
       // An outstanding unwatch still owns its slot until the server replies.
@@ -858,6 +948,34 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
 void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
   HARD_ASSERT(!change.cause().ok(), "Handling target error without a cause");
 
+  if (!watch_target_pacing_enabled_) {
+    // Ignore targets that have been removed already.
+    for (TargetId target_id : change.target_ids()) {
+      auto found = listen_targets_.find(target_id);
+      if (found != listen_targets_.end()) {
+        if (!watch_target_is_cold_.empty()) {
+          watch_target_is_cold_.erase(target_id);
+          watch_target_received_doc_.erase(target_id);
+          watch_targets_awaiting_current_.erase(target_id);
+        }
+        if (!one_shot_watch_targets_.empty()) {
+          one_shot_watch_targets_.erase(target_id);
+        }
+        auto retired_it = retired_watch_attribution_.find(target_id);
+        if (retired_it != retired_watch_attribution_.end()) {
+          retired_it->second.pop_front();
+          if (retired_it->second.empty()) {
+            retired_watch_attribution_.erase(retired_it);
+          }
+        }
+        listen_targets_.erase(found);
+        watch_change_aggregator_->RemoveTarget(target_id);
+        sync_engine_->HandleRejectedListen(target_id, change.cause());
+      }
+    }
+    return;
+  }
+
   bool released_slot = false;
   for (TargetId target_id : change.target_ids()) {
     const bool rejected_active_listen = sent_watch_targets_.erase(target_id) > 0;
@@ -868,6 +986,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
       ambiguous_unwatch_targets_.insert(target_id);
     } else {
       ambiguous_unwatch_targets_.erase(target_id);
+      retired_watch_attribution_.erase(target_id);
     }
     watch_change_aggregator_->RemoveTarget(target_id);
     acknowledged_watch_targets_.erase(target_id);
@@ -1106,7 +1225,9 @@ absl::optional<TargetData> RemoteStore::GetTargetDataForTarget(
     TargetId target_id) const {
   // The aggregator must not accept changes for a retired watch while a new
   // local listener with the same persisted ID waits for the unwatch to drain.
-  if (!sent_watch_targets_.count(target_id)) return absl::nullopt;
+  if (watch_target_pacing_enabled_ && !sent_watch_targets_.count(target_id)) {
+    return absl::nullopt;
+  }
   auto found = listen_targets_.find(target_id);
   return found != listen_targets_.end() ? found->second
                                         : absl::optional<TargetData>{};

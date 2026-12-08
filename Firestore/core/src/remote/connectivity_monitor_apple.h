@@ -133,6 +133,7 @@ class ConnectivityMonitorApple : public ConnectivityMonitor {
   bool diagnostic_awaiting_path_ = false;
 
   // Retro-only background/debounce state, confined to the Firestore worker queue.
+  const bool connectivity_hardening_enabled_ = true;
   bool in_background_ = false;
   double background_entered_at_ = 0;
   bool path_changed_in_background_ = false;
