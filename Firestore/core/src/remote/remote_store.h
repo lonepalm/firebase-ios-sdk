@@ -367,7 +367,8 @@ class RemoteStore : public TargetMetadataProvider,
   struct WatchTargetResumeState {
     bool is_limit = false;
     bool reached_current = false;
-    int32_t expected_count = 0;
+    bool removed_doc_billed = false;
+    int32_t server_count = -1;
     int32_t docs_counted = 0;
     int32_t replayed_unchanged_docs = 0;
     model::SnapshotVersion resume_version = model::SnapshotVersion::None();

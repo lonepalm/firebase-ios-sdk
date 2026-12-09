@@ -359,6 +359,13 @@ class WatchChangeAggregator {
    */
   bool IsActiveTarget(model::TargetId target_id) const;
 
+  /**
+   * Returns the current count of documents in the target. This includes both
+   * the number of documents that the LocalStore considers to be part of the
+   * target as well as any accumulated changes.
+   */
+  int GetCurrentDocumentCountForTarget(model::TargetId target_id);
+
  private:
   /**
    * Returns all `TargetId`s that the watch change applies to: either the
@@ -386,13 +393,6 @@ class WatchChangeAggregator {
       model::TargetId target_id,
       const model::DocumentKey& key,
       const absl::optional<model::MutableDocument>& updated_document);
-
-  /**
-   * Returns the current count of documents in the target. This includes both
-   * the number of documents that the LocalStore considers to be part of the
-   * target as well as any accumulated changes.
-   */
-  int GetCurrentDocumentCountForTarget(model::TargetId target_id);
 
   // PORTING NOTE: this method exists only for consistency with other platforms;
   // in C++, it's pretty much unnecessary.

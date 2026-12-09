@@ -593,6 +593,103 @@ using remote::WatchTargetChangeState;
     if ([ev[@"kind"] isEqual:@"listen_doc"]) staleDeltaDocs += [ev[@"count"] integerValue];
   }
   XCTAssertEqual(staleDeltaDocs, 2);
+
+  // Stale resume with 1 newly added doc (2 cached -> 3 on server): 1 wire + 2 unchanged = 3 total.
+  [events removeAllObjects];
+  [_driver disableNetwork];
+  [_driver enableNetwork];
+  [self send:WatchTargetChangeState::Added targets:{tItems, tEmpty}];
+  auto docC = model::MutableDocument::FoundDocument(
+      model::DocumentKey::FromPathString("items/c"),
+      model::SnapshotVersion(Timestamp(7100, 0)), model::ObjectValue{});
+  [_driver receiveWatchChange:remote::DocumentWatchChange({tItems}, {}, docC.key(), docC)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(3, absl::nullopt), tItems)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(0, absl::nullopt), tEmpty)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [self send:WatchTargetChangeState::Current targets:{tItems, tEmpty}];
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("rt-7200"))
+              snapshotVersion:model::SnapshotVersion(Timestamp(7200, 0))];
+  NSInteger staleAddedDocs = 0;
+  for (NSDictionary *ev in events) {
+    if ([ev[@"kind"] isEqual:@"listen_doc"]) staleAddedDocs += [ev[@"count"] integerValue];
+  }
+  XCTAssertEqual(staleAddedDocs, 3);
+
+  // Stale resume with 1 deleted doc (3 cached -> 2 on server): delete is unbilled, bills 2 remaining.
+  [events removeAllObjects];
+  [_driver disableNetwork];
+  [_driver enableNetwork];
+  [self send:WatchTargetChangeState::Added targets:{tItems, tEmpty}];
+  auto docCDeleted = model::MutableDocument::NoDocument(
+      docC.key(), model::SnapshotVersion(Timestamp(9100, 0)));
+  [_driver receiveWatchChange:remote::DocumentWatchChange({}, {tItems}, docC.key(), docCDeleted)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(2, absl::nullopt), tItems)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(0, absl::nullopt), tEmpty)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [self send:WatchTargetChangeState::Current targets:{tItems, tEmpty}];
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("rt-9200"))
+              snapshotVersion:model::SnapshotVersion(Timestamp(9200, 0))];
+  NSInteger staleDeletedDocs = 0;
+  for (NSDictionary *ev in events) {
+    if ([ev[@"kind"] isEqual:@"listen_doc"]) staleDeletedDocs += [ev[@"count"] integerValue];
+  }
+  XCTAssertEqual(staleDeletedDocs, 2);
+
+  // Stale resume with 1 found doc updated out of filter (2 cached -> 1 on server): 1 removed + 1 unchanged = 2.
+  [events removeAllObjects];
+  [_driver disableNetwork];
+  [_driver enableNetwork];
+  [self send:WatchTargetChangeState::Added targets:{tItems, tEmpty}];
+  auto docBOut = model::MutableDocument::FoundDocument(
+      docB.key(), model::SnapshotVersion(Timestamp(11100, 0)), model::ObjectValue{});
+  [_driver receiveWatchChange:remote::DocumentWatchChange({}, {tItems}, docB.key(), docBOut)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(1, absl::nullopt), tItems)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::ExistenceFilterWatchChange(remote::ExistenceFilter(0, absl::nullopt), tEmpty)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [self send:WatchTargetChangeState::Current targets:{tItems, tEmpty}];
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("rt-11200"))
+              snapshotVersion:model::SnapshotVersion(Timestamp(11200, 0))];
+  NSInteger staleRemovedOutDocs = 0;
+  for (NSDictionary *ev in events) {
+    if ([ev[@"kind"] isEqual:@"listen_doc"]) staleRemovedOutDocs += [ev[@"count"] integerValue];
+  }
+  XCTAssertEqual(staleRemovedOutDocs, 2);
+
+  // Stale resume without ExistenceFilter where the last cached doc is deleted:
+  // bills 1 empty read (not 1 stale doc read), and a post-CURRENT live add before NoChange bills 1 doc.
+  [events removeAllObjects];
+  [_driver disableNetwork];
+  [_driver enableNetwork];
+  [self send:WatchTargetChangeState::Added targets:{tItems}];
+  auto docADeleted = model::MutableDocument::NoDocument(
+      docA.key(), model::SnapshotVersion(Timestamp(13100, 0)));
+  [_driver receiveWatchChange:remote::DocumentWatchChange({}, {tItems}, docA.key(), docADeleted)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [self send:WatchTargetChangeState::Current targets:{tItems}];
+  auto docLive = model::MutableDocument::FoundDocument(
+      model::DocumentKey::FromPathString("items/live"),
+      model::SnapshotVersion(Timestamp(13150, 0)), model::ObjectValue{});
+  [_driver receiveWatchChange:remote::DocumentWatchChange({tItems}, {}, docLive.key(), docLive)
+              snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
+                                                        ByteString("rt-13200"))
+              snapshotVersion:model::SnapshotVersion(Timestamp(13200, 0))];
+  NSInteger filterlessDocs = 0, filterlessEmpty = 0;
+  for (NSDictionary *ev in events) {
+    if ([ev[@"kind"] isEqual:@"listen_doc"]) filterlessDocs += [ev[@"count"] integerValue];
+    if ([ev[@"kind"] isEqual:@"listen_empty"]) filterlessEmpty += [ev[@"count"] integerValue];
+  }
+  XCTAssertEqual(filterlessDocs, 1);
+  XCTAssertEqual(filterlessEmpty, 1);
 }
 
 - (void)testFreshAndStaleResumedLimitQueryReadTracking {

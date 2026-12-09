@@ -285,8 +285,11 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
   const bool is_resumed =
       has_resume_token ||
       target_data.snapshot_version() > SnapshotVersion::None();
+  const bool is_limit =
+      !target_data.target_or_pipeline().IsPipeline() &&
+      target_data.target_or_pipeline().target().HasLimit();
   DocumentKeySet remote_keys =
-      (has_resume_token || (tracking && is_resumed))
+      (has_resume_token || (tracking && is_resumed && is_limit))
           ? GetRemoteKeysForTarget(target_id)
           : DocumentKeySet{};
   const int32_t expected_count = static_cast<int32_t>(remote_keys.size());
@@ -300,12 +303,9 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
     if (is_resumed &&
         target_data.snapshot_version() > SnapshotVersion::None()) {
       WatchTargetResumeState resume_state;
-      resume_state.is_limit =
-          !target_data.target_or_pipeline().IsPipeline() &&
-          target_data.target_or_pipeline().target().HasLimit();
-      resume_state.expected_count = expected_count;
+      resume_state.is_limit = is_limit;
       resume_state.resume_version = target_data.snapshot_version();
-      if (resume_state.is_limit) {
+      if (is_limit) {
         resume_state.cached_keys = std::move(remote_keys);
       }
       watch_target_resumes_[target_id] = std::move(resume_state);
@@ -662,9 +662,16 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         }
         watch_targets_awaiting_current_.erase(target_id);
         auto resume_it = watch_target_resumes_.find(target_id);
-        if (resume_it != watch_target_resumes_.end()) {
+        if (resume_it != watch_target_resumes_.end() &&
+            !resume_it->second.reached_current) {
           resume_it->second.reached_current = true;
           resume_it->second.cached_keys = DocumentKeySet{};
+          if (!resume_it->second.is_limit &&
+              resume_it->second.server_count < 0) {
+            resume_it->second.server_count =
+                watch_change_aggregator_->GetCurrentDocumentCountForTarget(
+                    target_id);
+          }
         }
         auto cold_it = watch_target_is_cold_.find(target_id);
         if (cold_it == watch_target_is_cold_.end()) {
@@ -728,6 +735,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
               // stale (>=30m, billed) resumes; defer accounting to
               // RaiseWatchSnapshot where server snapshot_version is known.
               resume_it->second.docs_counted = 0;
+              resume_it->second.removed_doc_billed = false;
               resume_it->second.replayed_unchanged_docs = 0;
               resume_it->second.replayed_doc_path.clear();
               watch_targets_awaiting_current_.insert(target_id);
@@ -882,7 +890,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
               auto resume_it = watch_target_resumes_.find(target_id);
               if (resume_it != watch_target_resumes_.end() &&
                   !resume_it->second.reached_current) {
-                resume_it->second.docs_counted += 1;
+                resume_it->second.removed_doc_billed = true;
               }
             }
             const auto attr = target_attribution(target_id);
@@ -907,8 +915,19 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
     HARD_ASSERT(
         change.type() == WatchChange::Type::ExistenceFilter,
         "Expected WatchChange to be an instance of ExistenceFilterWatchChange");
-    watch_change_aggregator_->HandleExistenceFilter(
-        static_cast<const ExistenceFilterWatchChange&>(change));
+    const auto& filter_change =
+        static_cast<const ExistenceFilterWatchChange&>(change);
+    watch_change_aggregator_->HandleExistenceFilter(filter_change);
+    if (ReadTrackingEnabled()) {
+      TargetId target_id = filter_change.target_id();
+      if (watch_change_aggregator_->IsActiveTarget(target_id)) {
+        auto resume_it = watch_target_resumes_.find(target_id);
+        if (resume_it != watch_target_resumes_.end() &&
+            !resume_it->second.reached_current) {
+          resume_it->second.server_count = filter_change.filter().count();
+        }
+      }
+    }
   }
 
   if (snapshot_version != SnapshotVersion::None() &&
@@ -932,7 +951,6 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
   if (!watch_target_resumes_.empty()) {
     constexpr int64_t kStaleResumeThresholdSeconds = 30 * 60;
     const bool tracking = ReadTrackingEnabled();
-    const int64_t server_seconds = snapshot_version.timestamp().seconds();
     for (auto it = watch_target_resumes_.begin();
          it != watch_target_resumes_.end();) {
       const TargetId target_id = it->first;
@@ -942,9 +960,11 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
         continue;
       }
       if (tracking && remote_event.target_mismatches().count(target_id) == 0) {
-        const bool is_stale =
-            (server_seconds - r.resume_version.timestamp().seconds()) >=
-            kStaleResumeThresholdSeconds;
+        const Timestamp stale_cutoff(
+            r.resume_version.timestamp().seconds() +
+                kStaleResumeThresholdSeconds,
+            r.resume_version.timestamp().nanoseconds());
+        const bool is_stale = snapshot_version.timestamp() >= stale_cutoff;
         if (is_stale) {
           auto found = listen_targets_.find(target_id);
           if (found != listen_targets_.end()) {
@@ -960,19 +980,21 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
                 EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc",
                               emit_path, r.replayed_unchanged_docs, is_document,
                               false);
-              } else if (r.docs_counted == 0) {
+              } else if (r.docs_counted == 0 && !r.removed_doc_billed) {
                 EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty",
                               path, 1, is_document, false);
               }
             } else {
-              const int32_t min_billed =
-                  r.expected_count > 0 ? r.expected_count : 1;
-              const int32_t remaining = min_billed - r.docs_counted;
-              if (remaining > 0) {
-                if (r.expected_count == 0) {
+              const int32_t current_count =
+                  r.server_count > 0 ? r.server_count : 0;
+              if (current_count == 0) {
+                if (r.docs_counted == 0 && !r.removed_doc_billed) {
                   EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty",
                                 path, 1, is_document, false);
-                } else {
+                }
+              } else {
+                const int32_t remaining = current_count - r.docs_counted;
+                if (remaining > 0) {
                   EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc",
                                 path, remaining, is_document, false);
                 }
@@ -1091,6 +1113,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
           watch_target_received_doc_.erase(target_id);
           watch_targets_awaiting_current_.erase(target_id);
         }
+        watch_target_resumes_.erase(target_id);
         if (!one_shot_watch_targets_.empty()) {
           one_shot_watch_targets_.erase(target_id);
         }
@@ -1138,6 +1161,7 @@ void RemoteStore::ProcessTargetError(const WatchTargetChange& change) {
       watch_target_received_doc_.erase(target_id);
       watch_targets_awaiting_current_.erase(target_id);
     }
+    watch_target_resumes_.erase(target_id);
     if (!one_shot_watch_targets_.empty()) {
       one_shot_watch_targets_.erase(target_id);
     }
