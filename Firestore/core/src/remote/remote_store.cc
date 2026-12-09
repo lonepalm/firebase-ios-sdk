@@ -220,6 +220,7 @@ void RemoteStore::StopListening(TargetId target_id) {
     watch_target_received_doc_.erase(target_id);
     watch_targets_awaiting_current_.erase(target_id);
   }
+  watch_target_resumes_.erase(target_id);
   const bool was_one_shot = one_shot_watch_targets_.erase(target_id) > 0;
 
   if (!watch_target_pacing_enabled_) {
@@ -280,15 +281,29 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
 
   const TargetId target_id = target_data.target_id();
   const bool has_resume_token = !target_data.resume_token().empty();
+  const bool is_resumed =
+      has_resume_token ||
+      target_data.snapshot_version() > SnapshotVersion::None();
+  const int32_t expected_count =
+      is_resumed ? static_cast<int32_t>(GetRemoteKeysForTarget(target_id).size())
+                 : 0;
   if (ReadTrackingEnabled()) {
     // Match Serializer::EncodeTarget: a target is resumed if it carries either
     // a resume_token or a read_time (snapshot_version > None).
-    const bool is_resumed =
-        has_resume_token ||
-        target_data.snapshot_version() > SnapshotVersion::None();
     watch_target_is_cold_[target_id] = !is_resumed;
     watch_target_received_doc_[target_id] = false;
     watch_targets_awaiting_current_.erase(target_id);
+    watch_target_resumes_.erase(target_id);
+    if (is_resumed &&
+        target_data.snapshot_version() > SnapshotVersion::None()) {
+      WatchTargetResumeState resume_state;
+      resume_state.is_limit =
+          !target_data.target_or_pipeline().IsPipeline() &&
+          target_data.target_or_pipeline().target().HasLimit();
+      resume_state.expected_count = expected_count;
+      resume_state.resume_version = target_data.snapshot_version();
+      watch_target_resumes_[target_id] = std::move(resume_state);
+    }
     bool is_document = false;
     std::string path =
         TargetTrackingPath(target_data.target_or_pipeline(), &is_document);
@@ -299,9 +314,7 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
 
   // Add expectedCount to target if there is a resume token.
   if (has_resume_token) {
-    int32_t expectedCount =
-        GetRemoteKeysForTarget(target_id).size();
-    TargetData new_target_data = target_data.WithExpectedCount(expectedCount);
+    TargetData new_target_data = target_data.WithExpectedCount(expected_count);
     watch_stream_->WatchQuery(new_target_data);
   } else {
     watch_stream_->WatchQuery(target_data);
@@ -538,6 +551,7 @@ void RemoteStore::CleanUpWatchStreamState() {
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
+  watch_target_resumes_.clear();
   retired_watch_attribution_.clear();
 }
 
@@ -560,6 +574,7 @@ void RemoteStore::OnWatchStreamOpen() {
   watch_target_is_cold_.clear();
   watch_target_received_doc_.clear();
   watch_targets_awaiting_current_.clear();
+  watch_target_resumes_.clear();
   retired_watch_attribution_.clear();
 
   if (!watch_target_pacing_enabled_) {
@@ -640,6 +655,10 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
           return;
         }
         watch_targets_awaiting_current_.erase(target_id);
+        auto resume_it = watch_target_resumes_.find(target_id);
+        if (resume_it != watch_target_resumes_.end()) {
+          resume_it->second.reached_current = true;
+        }
         auto cold_it = watch_target_is_cold_.find(target_id);
         if (cold_it == watch_target_is_cold_.end()) {
           return;
@@ -657,6 +676,9 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             const bool is_one_shot = one_shot_watch_targets_.count(target_id) > 0;
             EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty", path,
                           1, is_document, false);
+          }
+          if (resume_it != watch_target_resumes_.end()) {
+            watch_target_resumes_.erase(resume_it);
           }
         }
       };
@@ -691,6 +713,18 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         if (ReadTrackingEnabled()) {
           auto mark_reset_cold = [&](TargetId target_id) {
             if (!watch_change_aggregator_->IsActiveTarget(target_id)) return;
+            auto resume_it = watch_target_resumes_.find(target_id);
+            if (resume_it != watch_target_resumes_.end() &&
+                resume_it->second.is_limit) {
+              // Limit queries receive Reset on both fresh (<30m, unbilled) and
+              // stale (>=30m, billed) resumes; defer accounting to
+              // RaiseWatchSnapshot where server snapshot_version is known.
+              resume_it->second.docs_counted = 0;
+              resume_it->second.replayed_unchanged_docs = 0;
+              resume_it->second.replayed_doc_path.clear();
+              watch_targets_awaiting_current_.insert(target_id);
+              return;
+            }
             watch_target_is_cold_[target_id] = true;
             watch_target_received_doc_[target_id] = false;
             watch_targets_awaiting_current_.insert(target_id);
@@ -796,10 +830,34 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             (!doc_change.updated_target_ids().empty() ||
              !doc_change.removed_target_ids().empty())) {
           std::string doc_path = doc_change.document_key().ToString();
+          const SnapshotVersion& doc_version =
+              doc_change.new_document()->version();
+          auto has_retired_attribution = [&](TargetId target_id) {
+            auto retired_it = retired_watch_attribution_.find(target_id);
+            return retired_it != retired_watch_attribution_.end() &&
+                   !retired_it->second.empty();
+          };
           for (TargetId target_id : doc_change.updated_target_ids()) {
-            if (watch_target_is_cold_.count(target_id) > 0 &&
+            if (!has_retired_attribution(target_id) &&
                 watch_change_aggregator_->IsActiveTarget(target_id)) {
-              watch_target_received_doc_[target_id] = true;
+              if (watch_target_is_cold_.count(target_id) > 0) {
+                watch_target_received_doc_[target_id] = true;
+              }
+              auto resume_it = watch_target_resumes_.find(target_id);
+              if (resume_it != watch_target_resumes_.end()) {
+                auto& resume_state = resume_it->second;
+                if (resume_state.is_limit &&
+                    doc_version <= resume_state.resume_version) {
+                  // Unchanged docs replayed on a resumed limit query are only
+                  // billed if the resume token is stale (>=30m).
+                  resume_state.replayed_unchanged_docs += 1;
+                  if (resume_state.replayed_doc_path.empty()) {
+                    resume_state.replayed_doc_path = doc_path;
+                  }
+                  continue;
+                }
+                resume_state.docs_counted += 1;
+              }
             }
             const auto attr = target_attribution(target_id);
             EmitReadEvent(attr.is_one_shot ? "oneshot_doc" : "listen_doc",
@@ -808,6 +866,13 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
           // A found document removed from a filtered query (updated out of the
           // result set) is billed as a read by Firestore.
           for (TargetId target_id : doc_change.removed_target_ids()) {
+            if (!has_retired_attribution(target_id) &&
+                watch_change_aggregator_->IsActiveTarget(target_id)) {
+              auto resume_it = watch_target_resumes_.find(target_id);
+              if (resume_it != watch_target_resumes_.end()) {
+                resume_it->second.docs_counted += 1;
+              }
+            }
             const auto attr = target_attribution(target_id);
             EmitReadEvent(attr.is_one_shot ? "oneshot_doc" : "listen_doc",
                           doc_path, 1, attr.is_document, false);
@@ -851,6 +916,62 @@ void RemoteStore::RaiseWatchSnapshot(const SnapshotVersion& snapshot_version) {
 
   RemoteEvent remote_event =
       watch_change_aggregator_->CreateRemoteEvent(snapshot_version);
+
+  if (!watch_target_resumes_.empty()) {
+    constexpr int64_t kStaleResumeThresholdSeconds = 30 * 60;
+    const bool tracking = ReadTrackingEnabled();
+    const int64_t server_seconds = snapshot_version.timestamp().seconds();
+    for (auto it = watch_target_resumes_.begin();
+         it != watch_target_resumes_.end();) {
+      const TargetId target_id = it->first;
+      const WatchTargetResumeState& r = it->second;
+      if (!r.reached_current) {
+        ++it;
+        continue;
+      }
+      if (tracking && remote_event.target_mismatches().count(target_id) == 0) {
+        const bool is_stale =
+            (server_seconds - r.resume_version.timestamp().seconds()) >=
+            kStaleResumeThresholdSeconds;
+        if (is_stale) {
+          auto found = listen_targets_.find(target_id);
+          if (found != listen_targets_.end()) {
+            bool is_document = false;
+            std::string path = TargetTrackingPath(
+                found->second.target_or_pipeline(), &is_document);
+            const bool is_one_shot =
+                one_shot_watch_targets_.count(target_id) > 0;
+            if (r.is_limit) {
+              if (r.replayed_unchanged_docs > 0) {
+                const std::string& emit_path =
+                    r.replayed_doc_path.empty() ? path : r.replayed_doc_path;
+                EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc",
+                              emit_path, r.replayed_unchanged_docs, is_document,
+                              false);
+              } else if (r.docs_counted == 0) {
+                EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty",
+                              path, 1, is_document, false);
+              }
+            } else {
+              const int32_t min_billed =
+                  r.expected_count > 0 ? r.expected_count : 1;
+              const int32_t remaining = min_billed - r.docs_counted;
+              if (remaining > 0) {
+                if (r.expected_count == 0) {
+                  EmitReadEvent(is_one_shot ? "oneshot_empty" : "listen_empty",
+                                path, 1, is_document, false);
+                } else {
+                  EmitReadEvent(is_one_shot ? "oneshot_doc" : "listen_doc",
+                                path, remaining, is_document, false);
+                }
+              }
+            }
+          }
+        }
+      }
+      it = watch_target_resumes_.erase(it);
+    }
+  }
 
   // Update in-memory resume tokens. `LocalStore` will update the persistent
   // view of these when applying the completed `RemoteEvent`.
