@@ -281,13 +281,16 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
 
   const TargetId target_id = target_data.target_id();
   const bool has_resume_token = !target_data.resume_token().empty();
+  const bool tracking = ReadTrackingEnabled();
   const bool is_resumed =
       has_resume_token ||
       target_data.snapshot_version() > SnapshotVersion::None();
-  const int32_t expected_count =
-      is_resumed ? static_cast<int32_t>(GetRemoteKeysForTarget(target_id).size())
-                 : 0;
-  if (ReadTrackingEnabled()) {
+  DocumentKeySet remote_keys =
+      (has_resume_token || (tracking && is_resumed))
+          ? GetRemoteKeysForTarget(target_id)
+          : DocumentKeySet{};
+  const int32_t expected_count = static_cast<int32_t>(remote_keys.size());
+  if (tracking) {
     // Match Serializer::EncodeTarget: a target is resumed if it carries either
     // a resume_token or a read_time (snapshot_version > None).
     watch_target_is_cold_[target_id] = !is_resumed;
@@ -302,6 +305,9 @@ void RemoteStore::SendWatchRequest(const TargetData& target_data) {
           target_data.target_or_pipeline().target().HasLimit();
       resume_state.expected_count = expected_count;
       resume_state.resume_version = target_data.snapshot_version();
+      if (resume_state.is_limit) {
+        resume_state.cached_keys = std::move(remote_keys);
+      }
       watch_target_resumes_[target_id] = std::move(resume_state);
     }
     bool is_document = false;
@@ -658,6 +664,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
         auto resume_it = watch_target_resumes_.find(target_id);
         if (resume_it != watch_target_resumes_.end()) {
           resume_it->second.reached_current = true;
+          resume_it->second.cached_keys = DocumentKeySet{};
         }
         auto cold_it = watch_target_is_cold_.find(target_id);
         if (cold_it == watch_target_is_cold_.end()) {
@@ -715,6 +722,7 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             if (!watch_change_aggregator_->IsActiveTarget(target_id)) return;
             auto resume_it = watch_target_resumes_.find(target_id);
             if (resume_it != watch_target_resumes_.end() &&
+                !resume_it->second.reached_current &&
                 resume_it->second.is_limit) {
               // Limit queries receive Reset on both fresh (<30m, unbilled) and
               // stale (>=30m, billed) resumes; defer accounting to
@@ -844,12 +852,15 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
                 watch_target_received_doc_[target_id] = true;
               }
               auto resume_it = watch_target_resumes_.find(target_id);
-              if (resume_it != watch_target_resumes_.end()) {
+              if (resume_it != watch_target_resumes_.end() &&
+                  !resume_it->second.reached_current) {
                 auto& resume_state = resume_it->second;
                 if (resume_state.is_limit &&
-                    doc_version <= resume_state.resume_version) {
-                  // Unchanged docs replayed on a resumed limit query are only
-                  // billed if the resume token is stale (>=30m).
+                    doc_version <= resume_state.resume_version &&
+                    resume_state.cached_keys.contains(
+                        doc_change.document_key())) {
+                  // Unchanged cached docs replayed on a resumed limit query are
+                  // only billed if the resume token is stale (>=30m).
                   resume_state.replayed_unchanged_docs += 1;
                   if (resume_state.replayed_doc_path.empty()) {
                     resume_state.replayed_doc_path = doc_path;
@@ -869,7 +880,8 @@ void RemoteStore::OnWatchStreamChange(const WatchChange& change,
             if (!has_retired_attribution(target_id) &&
                 watch_change_aggregator_->IsActiveTarget(target_id)) {
               auto resume_it = watch_target_resumes_.find(target_id);
-              if (resume_it != watch_target_resumes_.end()) {
+              if (resume_it != watch_target_resumes_.end() &&
+                  !resume_it->second.reached_current) {
                 resume_it->second.docs_counted += 1;
               }
             }

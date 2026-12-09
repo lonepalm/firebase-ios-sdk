@@ -622,13 +622,19 @@ using remote::WatchTargetChangeState;
                                                         ByteString("rt-1000"))
               snapshotVersion:model::SnapshotVersion(Timestamp(1000, 0))];
 
-  // Fresh resume (<30m): server sends Reset + 2 unchanged replays + 1 new doc; empty sends Reset.
-  // Only the 1 newly modified doc should be counted as a billed read.
+  // Fresh resume (<30m): server sends Reset + 2 cached unchanged replays (d1, d2) +
+  // 1 older uncached doc sliding into the limit window (dOlder, v400 <= 1000) + 1 new doc (d3);
+  // empty sends Reset. Cached unchanged replays are unbilled; dOlder and d3 are billed (2).
+  // Then after target CURRENT (before global NoChange), another doc with version <= resume_version
+  // must also be billed (1) rather than suppressed (total = 3).
   [events removeAllObjects];
   [_driver disableNetwork];
   [_driver enableNetwork];
   [self send:WatchTargetChangeState::Added targets:{tLikes, tEmpty}];
   [self send:WatchTargetChangeState::Reset targets:{tLikes, tEmpty}];
+  auto dOlder = model::MutableDocument::FoundDocument(
+      model::DocumentKey::FromPathString("receivedLikes/older"),
+      model::SnapshotVersion(Timestamp(400, 0)), model::ObjectValue{});
   auto d3 = model::MutableDocument::FoundDocument(
       model::DocumentKey::FromPathString("receivedLikes/3"),
       model::SnapshotVersion(Timestamp(1200, 0)), model::ObjectValue{});
@@ -636,9 +642,14 @@ using remote::WatchTargetChangeState;
               snapshotVersion:model::SnapshotVersion::None()];
   [_driver receiveWatchChange:remote::DocumentWatchChange({tLikes}, {}, d2.key(), d2)
               snapshotVersion:model::SnapshotVersion::None()];
+  [_driver receiveWatchChange:remote::DocumentWatchChange({tLikes}, {}, dOlder.key(), dOlder)
+              snapshotVersion:model::SnapshotVersion::None()];
   [_driver receiveWatchChange:remote::DocumentWatchChange({tLikes}, {}, d3.key(), d3)
               snapshotVersion:model::SnapshotVersion::None()];
   [self send:WatchTargetChangeState::Current targets:{tLikes, tEmpty}];
+  // Live doc arriving after CURRENT but before the global NoChange snapshot must not be suppressed.
+  [_driver receiveWatchChange:remote::DocumentWatchChange({tLikes}, {}, d1.key(), d1)
+              snapshotVersion:model::SnapshotVersion::None()];
   [_driver receiveWatchChange:remote::WatchTargetChange(WatchTargetChangeState::NoChange, {},
                                                         ByteString("rt-1300"))
               snapshotVersion:model::SnapshotVersion(Timestamp(1300, 0))];
@@ -647,7 +658,7 @@ using remote::WatchTargetChangeState;
     if ([ev[@"kind"] isEqual:@"listen_doc"]) freshDocs += [ev[@"count"] integerValue];
     if ([ev[@"kind"] isEqual:@"listen_empty"]) freshEmpty += [ev[@"count"] integerValue];
   }
-  XCTAssertEqual(freshDocs, 1);
+  XCTAssertEqual(freshDocs, 3);
   XCTAssertEqual(freshEmpty, 0);
 
   // Subsequent live update after CURRENT (even an older doc sliding back in) is billed normally.

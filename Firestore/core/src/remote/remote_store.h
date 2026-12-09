@@ -26,6 +26,7 @@
 #include "Firestore/core/src/api/pipeline.h"
 #include "Firestore/core/src/core/transaction.h"
 #include "Firestore/core/src/local/target_data.h"
+#include "Firestore/core/src/model/document_key_set.h"
 #include "Firestore/core/src/model/model_fwd.h"
 #include "Firestore/core/src/model/mutation_batch.h"
 #include "Firestore/core/src/model/types.h"
@@ -370,6 +371,7 @@ class RemoteStore : public TargetMetadataProvider,
     int32_t docs_counted = 0;
     int32_t replayed_unchanged_docs = 0;
     model::SnapshotVersion resume_version = model::SnapshotVersion::None();
+    model::DocumentKeySet cached_keys;
     std::string replayed_doc_path;
   };
   std::unordered_map<model::TargetId, bool> watch_target_is_cold_;
