@@ -26,6 +26,7 @@
 #include "Firestore/core/src/api/pipeline.h"
 #include "Firestore/core/src/core/transaction.h"
 #include "Firestore/core/src/local/target_data.h"
+#include "Firestore/core/src/model/document_key_set.h"
 #include "Firestore/core/src/model/model_fwd.h"
 #include "Firestore/core/src/model/mutation_batch.h"
 #include "Firestore/core/src/model/types.h"
@@ -363,9 +364,22 @@ class RemoteStore : public TargetMetadataProvider,
   bool prefer_unwatch_next_ = false;
   std::unordered_map<model::TargetId, local::QueryPurpose>
       watch_purpose_overrides_;
+  struct WatchTargetResumeState {
+    bool is_limit = false;
+    bool reached_current = false;
+    bool removed_doc_billed = false;
+    int32_t server_count = -1;
+    int32_t docs_counted = 0;
+    int32_t replayed_unchanged_docs = 0;
+    model::SnapshotVersion resume_version = model::SnapshotVersion::None();
+    model::DocumentKeySet cached_keys;
+    std::string replayed_doc_path;
+  };
   std::unordered_map<model::TargetId, bool> watch_target_is_cold_;
   std::unordered_map<model::TargetId, bool> watch_target_received_doc_;
   std::unordered_set<model::TargetId> watch_targets_awaiting_current_;
+  std::unordered_map<model::TargetId, WatchTargetResumeState>
+      watch_target_resumes_;
   std::unordered_set<model::TargetId> one_shot_watch_targets_;
   struct RetiredWatchAttribution {
     bool is_one_shot = false;
