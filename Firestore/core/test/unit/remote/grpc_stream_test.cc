@@ -16,6 +16,7 @@
 
 #include "Firestore/core/src/remote/grpc_stream.h"
 
+#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -473,6 +474,111 @@ TEST_F(GrpcStreamTest, DoubleFinish_FailThenFailAgain) {
   // finish operation that has already been enqueued by `OnOperationFailed`
   // rather than adding a new operation.
   ForceFinish({{Type::Finish, CompletionResult::Error}});
+}
+
+TEST_F(GrpcStreamTest, FinishImmediatelyTimesOutWithoutBlockingWhenQueueIsStuck) {
+  worker_queue->EnqueueBlocking([&] {
+    stream->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    stream->Start();
+    stream->Write({});
+  });
+
+  // Intentionally do not poll `grpc_queue_` while shutting down: the pending
+  // Read and Write completions cannot leave the queue, so shutdown must time
+  // out instead of deadlocking `worker_queue`, and destroying `stream` while
+  // completions are still queued must remain memory-safe.
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_NO_THROW(stream->FinishImmediately());
+    EXPECT_TRUE(stream->GetResponseHeaders().empty());
+    stream.reset();
+  });
+
+  // Explicitly drain the gRPC queue and worker queue after `stream` is gone.
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
+  EXPECT_EQ(observed_states(), States({"OnStreamStart"}));
+}
+
+TEST_F(GrpcStreamTest, ShutdownTimesOutOnStuckFinishAfterOperationFailed) {
+  worker_queue->EnqueueBlocking([&] {
+    stream->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    stream->Start();
+  });
+
+  // Fail Read so `OnOperationFailed` drains Read and enqueues `Finish`, then
+  // stop polling so `Finish` remains stuck on `grpc_queue_`.
+  ForceFinish({{Type::Read, CompletionResult::Error}});
+
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_NO_THROW(stream->FinishImmediately());
+    EXPECT_TRUE(stream->GetResponseHeaders().empty());
+    stream.reset();
+  });
+
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
+  EXPECT_EQ(observed_states(), States({"OnStreamStart"}));
+}
+
+TEST_F(GrpcStreamTest,
+       FinishAndNotifyTimesOutAndCallbackReadsHeadersAndDestroysStream) {
+  using Destroy = DestroyingObserver::Destroy;
+  DestroyingObserver destroying_observer{Destroy::OnFinish};
+  stream = tester.CreateStream(&destroying_observer);
+  bool headers_empty = false;
+  destroying_observer.shutdown = [&] {
+    headers_empty = stream->GetResponseHeaders().empty();
+    stream.reset();
+  };
+
+  worker_queue->EnqueueBlocking([&] {
+    stream->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    stream->Start();
+    stream->Write({});
+  });
+
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_NO_THROW(
+        stream->FinishAndNotify(Status{Error::kErrorUnavailable, ""}));
+    EXPECT_EQ(stream, nullptr);
+  });
+
+  EXPECT_TRUE(headers_empty);
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
+}
+
+TEST_F(GrpcStreamTest,
+       OnOperationFailedTimesOutWithoutBlockingWhenSiblingOpIsStuck) {
+  worker_queue->EnqueueBlocking([&] {
+    stream->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    stream->Start();
+    stream->Write({});
+  });
+
+  // Fail only one pending completion and stop polling so the sibling completion
+  // remains stuck on `grpc_queue_`.
+  auto future = tester.ForceFinishAsync([&](GrpcCompletion* completion) {
+    completion->Complete(false);
+    return true;
+  });
+  stream->context()->TryCancel();
+  future.wait();
+
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_EQ(observed_states(),
+              States({"OnStreamStart", "OnStreamFinish(Unavailable)"}));
+    EXPECT_TRUE(stream->GetResponseHeaders().empty());
+    stream.reset();
+  });
+
+  // Drain the remaining detached completion after `stream` is destroyed.
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
 }
 
 }  // namespace remote

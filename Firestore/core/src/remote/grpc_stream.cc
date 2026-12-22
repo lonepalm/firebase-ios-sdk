@@ -46,17 +46,14 @@ using Type = GrpcCompletion::Type;
 // `GrpcStream`. In turn, `GrpcStream` will decide whether to notify its
 // observer.
 //
-// `GrpcStream` owns the gRPC objects (such as `grpc::ClientContext`) that must
-// be valid until all `GrpcCompletion`s issued by this stream come back from the
-// gRPC completion queue. `GrpcCompletion`s contain an `std::promise` that is
-// fulfilled once the completion is taken off the gRPC completion queue, and
-// `GrpcCompletion::WaitUntilOffQueue` allows blocking on this. `GrpcStream`
-// holds non-owning pointers to all the completions that it issued (and removes
-// pointers to completions once they ran). `GrpcStream::Finish` and
-// `GrpcStream::WriteAndFinish` block on `GrpcCompletion::WaitUntilOffQueue` for
-// all the currently-pending completions, thus ensuring that the stream can be
-// safely released (along with the gRPC objects the stream owns) after `Finish`
-// or `WriteAndFinish` have completed.
+// `GrpcStream` shares ownership of its gRPC objects (`grpc::ClientContext` and
+// `call`) with every `GrpcCompletion` it issues via `CallState`. During
+// shutdown, `FastFinishCompletionsBlocking` cancels all pending completions and
+// waits up to a bounded deadline for them to leave the gRPC completion queue.
+// If any completion fails to drain before the deadline, the wrapper detaches
+// and returns without blocking `worker_queue_` indefinitely, while the still-
+// queued `GrpcCompletion`s keep `CallState` alive until gRPC eventually pops
+// them.
 
 namespace internal {
 
@@ -127,8 +124,8 @@ GrpcStream::GrpcStream(
     const std::shared_ptr<util::AsyncQueue>& worker_queue,
     GrpcConnection* grpc_connection,
     GrpcStreamObserver* observer)
-    : context_{std::move(NOT_NULL(context))},
-      call_{std::move(NOT_NULL(call))},
+    : call_state_{std::make_shared<CallState>(
+          CallState{std::move(NOT_NULL(context)), std::move(NOT_NULL(call))})},
       worker_queue_{NOT_NULL(worker_queue)},
       grpc_connection_{NOT_NULL(grpc_connection)},
       observer_{NOT_NULL(observer)} {
@@ -146,11 +143,11 @@ void GrpcStream::Start() {
   // Make starting a quick operation that avoids a roundtrip to the server by
   // skipping the wait for initial server metadata (instead, it will be
   // automatically coalesced with the first write operation).
-  context_->set_initial_metadata_corked(true);
+  call_state_->context->set_initial_metadata_corked(true);
   // It's generally okay to pass a null pointer as a tag; in this case in
   // particular, the tag will never come back from the completion queue (by
   // design).
-  call_->StartCall(nullptr);
+  call_state_->call->StartCall(nullptr);
 
   if (observer_) {
     // Start listening for new messages.
@@ -170,7 +167,7 @@ void GrpcStream::Read() {
       Type::Read, [this](const std::shared_ptr<GrpcCompletion>& completion) {
         OnRead(*completion->message());
       });
-  call_->Read(completion->message(), completion.get());
+  call_state_->call->Read(completion->message(), completion.get());
 }
 
 void GrpcStream::Write(grpc::ByteBuffer&& message) {
@@ -194,7 +191,8 @@ void GrpcStream::MaybeWrite(std::optional<BufferedWrite> maybe_write) {
       [this](const std::shared_ptr<GrpcCompletion>&) { OnWrite(); });
   *completion->message() = write.message;
 
-  call_->Write(*completion->message(), write.options, completion.get());
+  call_state_->call->Write(*completion->message(), write.options,
+                           completion.get());
 }
 
 void GrpcStream::FinishImmediately() {
@@ -222,28 +220,56 @@ void GrpcStream::Shutdown() {
   LOG_DEBUG("GrpcStream('%x'): shutting down; completions: %s, is finished: %s",
             this, completions_.size(), is_grpc_call_finished_);
 
+  GrpcConnection* connection = grpc_connection_;
   MaybeUnregister();
 
-  // If completions are empty but the call hasn't been finished, it means this
-  // stream has never started. Calling `Finish` on the underlying gRPC call is
-  // invalid if it wasn't started previously.
-  if (!completions_.empty() && !is_grpc_call_finished_) {
-    // Important: during normal operation, the stream always has a pending read
-    // operation, so `Shutdown` would hang indefinitely if we didn't cancel the
-    // `context_`. However, if the stream has already failed, avoid cancelling
-    // the context to avoid overwriting the status captured during the
-    // `OnOperationFailed`.
-
-    context_->TryCancel();
-    FinishGrpcCall({});
+  if (completions_.empty()) {
+    return;
   }
 
-  // Drain the completions -- `Shutdown` guarantees to bring the stream into
-  // destructible state. Two possibilities here:
-  // - completions are empty -- nothing to block on;
-  // - the only completion is "finish" (whether enqueued by this function or
-  //   previously) -- "finish" is a very fast operation.
-  FastFinishCompletionsBlocking();
+  const auto deadline =
+      std::chrono::steady_clock::now() + fast_finish_timeout_;
+  bool all_drained = true;
+
+  // Always cancel the context during unconditional shutdown: active streams
+  // have a pending read (and possibly write) that would otherwise block, and
+  // even an already-enqueued `Finish` should unblock promptly when tearing down
+  // without waiting for server status.
+  call_state_->context->TryCancel();
+
+  bool timed_out_post_finish = is_grpc_call_finished_;
+  if (!is_grpc_call_finished_) {
+    all_drained = FinishGrpcCall({}, deadline);
+    if (all_drained) {
+      timed_out_post_finish = true;
+    }
+  }
+
+  // Drain remaining completions (`Finish` if enqueued above or previously).
+  if (all_drained) {
+    all_drained = FastFinishCompletionsBlocking(deadline);
+  }
+
+  if (!all_drained) {
+    HandleDrainTimeout(connection, timed_out_post_finish);
+  }
+}
+
+void GrpcStream::HandleDrainTimeout(GrpcConnection* connection,
+                                    bool post_finish) {
+  is_detached_ = true;
+  if (const auto generation = DiagnosticGeneration()) {
+    EmitDiagnostic(
+        generation, "stream", "shutdown_timeout",
+        {
+            {"schema_version", 3},
+            {"timeout_ms", static_cast<double>(fast_finish_timeout_.count())},
+            {"post_finish", post_finish ? 1.0 : 0.0},
+        });
+  }
+  if (connection) {
+    connection->ResetChannel();
+  }
 }
 
 void GrpcStream::MaybeUnregister() {
@@ -253,7 +279,9 @@ void GrpcStream::MaybeUnregister() {
   }
 }
 
-void GrpcStream::FinishGrpcCall(const OnSuccess& callback) {
+bool GrpcStream::FinishGrpcCall(
+    const OnSuccess& callback,
+    std::chrono::steady_clock::time_point deadline) {
   LOG_DEBUG("GrpcStream('%x'): finishing the underlying call", this);
 
   HARD_ASSERT(!is_grpc_call_finished_, "FinishGrpcCall called twice");
@@ -261,12 +289,16 @@ void GrpcStream::FinishGrpcCall(const OnSuccess& callback) {
 
   // All completions issued by this call must be taken off the queue before
   // finish operation can be enqueued.
-  FastFinishCompletionsBlocking();
+  if (!FastFinishCompletionsBlocking(deadline)) {
+    return false;
+  }
   auto completion = NewCompletion(Type::Finish, callback);
-  call_->Finish(completion->status(), completion.get());
+  call_state_->call->Finish(completion->status(), completion.get());
+  return true;
 }
 
-void GrpcStream::FastFinishCompletionsBlocking() {
+bool GrpcStream::FastFinishCompletionsBlocking(
+    std::chrono::steady_clock::time_point deadline) {
   LOG_DEBUG("GrpcStream('%x'): fast finishing %s completion(s)", this,
             completions_.size());
 
@@ -279,14 +311,26 @@ void GrpcStream::FastFinishCompletionsBlocking() {
     completion->Cancel();
   }
 
+  bool all_drained = true;
   for (const auto& completion : completions_) {
-    // This is blocking.
-    completion->WaitUntilOffQueue();
+    // Bound the wait so a wedged gRPC completion cannot deadlock
+    // `worker_queue_`. Each `GrpcCompletion` retains `call_state_`, so
+    // releasing this stream on timeout keeps gRPC's context/call valid until
+    // the tag eventually drains.
+    if (completion->WaitUntilOffQueue(deadline) != std::future_status::ready) {
+      all_drained = false;
+      LOG_WARN(
+          "GrpcStream('%x'): timed out waiting for completion type %s to leave "
+          "gRPC queue; detaching stuck call state",
+          this, completion->type());
+      break;
+    }
   }
 
   // This will release all the shared pointers to GrpcCompletion, leaving it
   // up to gRPC to actually call Complete and trigger deletion.
   completions_.clear();
+  return all_drained;
 }
 
 bool GrpcStream::WriteAndFinish(grpc::ByteBuffer&& message) {
@@ -309,8 +353,8 @@ bool GrpcStream::TryLastWrite(grpc::ByteBuffer&& message) {
   BufferedWrite last_write = std::move(maybe_write).value();
   auto completion = NewCompletion(Type::Write, {});
   *completion->message() = last_write.message;
-  call_->WriteLast(*completion->message(), grpc::WriteOptions{},
-                   completion.get());
+  call_state_->call->WriteLast(*completion->message(), grpc::WriteOptions{},
+                               completion.get());
 
   // Empirically, the write normally takes less than a millisecond to finish
   // (both with and without network connection), and never more than several
@@ -319,12 +363,16 @@ bool GrpcStream::TryLastWrite(grpc::ByteBuffer&& message) {
   // indefinitely (in that case, rely on the fact that cancelling a gRPC call
   // makes all pending operations come back from the queue quickly).
 
-  auto status = completion->WaitUntilOffQueue(std::chrono::milliseconds(500));
+  auto status = completion->WaitUntilOffQueue(std::chrono::steady_clock::now() +
+                                            std::chrono::milliseconds(500));
   return status == std::future_status::ready;
 }
 
 GrpcStream::Metadata GrpcStream::GetResponseHeaders() const {
-  return context_->GetServerInitialMetadata();
+  if (is_detached_) {
+    return {};
+  }
+  return call_state_->context->GetServerInitialMetadata();
 }
 
 // Callbacks
@@ -354,10 +402,20 @@ void GrpcStream::OnOperationFailed() {
     return;
   }
 
-  FinishGrpcCall([this](const std::shared_ptr<GrpcCompletion>& completion) {
-    Status status = ConvertStatus(*completion->status());
-    FinishAndNotify(status);
-  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + fast_finish_timeout_;
+  if (!FinishGrpcCall(
+          [this](const std::shared_ptr<GrpcCompletion>& completion) {
+            Status status = ConvertStatus(*completion->status());
+            FinishAndNotify(status);
+          },
+          deadline)) {
+    call_state_->context->TryCancel();
+    HandleDrainTimeout(grpc_connection_, /*post_finish=*/false);
+    FinishAndNotify(
+        Status{Error::kErrorUnavailable,
+               "gRPC stream timed out draining pending operations"});
+  }
 }
 
 void GrpcStream::RemoveCompletion(
@@ -389,8 +447,8 @@ std::shared_ptr<GrpcCompletion> GrpcStream::NewCompletion(
       };
 
   // For lifetime details, see `GrpcCompletion` class comment.
-  auto completion =
-      GrpcCompletion::Create(tag, worker_queue_, std::move(decorated));
+  auto completion = GrpcCompletion::Create(
+      tag, worker_queue_, std::move(decorated), call_state_);
   completions_.push_back(completion);
   return completion;
 }

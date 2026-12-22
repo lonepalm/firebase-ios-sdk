@@ -17,6 +17,7 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_GRPC_STREAM_H_
 #define FIRESTORE_CORE_SRC_REMOTE_GRPC_STREAM_H_
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -198,10 +199,27 @@ class GrpcStream : public GrpcCall {
 
   /** For tests only */
   grpc::ClientContext* context() override {
-    return context_.get();
+    return call_state_->context.get();
+  }
+
+  void SetFastFinishTimeoutForTesting(std::chrono::milliseconds timeout) {
+    fast_finish_timeout_ = timeout;
   }
 
  private:
+  struct CallState {
+    // gRPC requires the `context` and `call` objects to be valid until the last
+    // gRPC operation associated with this stream finishes. Note that
+    // `grpc::ClientContext` is _not_ reference-counted.
+    //
+    // Important: `call` has to be destroyed before `context`, so declaration
+    // order matters here. Despite the unique pointer, `call` is actually
+    // a non-owning handle, and the memory it refers to (part of a gRPC memory
+    // arena) will be released once `context` (which is owning) is released.
+    std::unique_ptr<grpc::ClientContext> context;
+    std::unique_ptr<grpc::GenericClientAsyncReaderWriter> call;
+  };
+
   friend class WatchStream;  // Reads opt-in counters on the same worker queue.
   void Read();
   void MaybeWrite(absl::optional<internal::BufferedWrite> maybe_write);
@@ -223,35 +241,26 @@ class GrpcStream : public GrpcCall {
   std::shared_ptr<GrpcCompletion> NewCompletion(GrpcCompletion::Type tag,
                                                 const OnSuccess& on_success);
   // Finishes the underlying gRPC call. Must always be invoked on any call that
-  // was started. Presumes that any pending completions will quickly come off
-  // the queue and will block until they do, so this must only be invoked when
-  // the current call either failed (`OnOperationFailed`) or canceled.
-  void FinishGrpcCall(const OnSuccess& callback);
+  // was started. Returns true if pending completions drained before `deadline`
+  // and `call->Finish` was enqueued; returns false if draining timed out and
+  // the stuck call state was detached.
+  bool FinishGrpcCall(const OnSuccess& callback,
+                      std::chrono::steady_clock::time_point deadline);
 
-  // Blocks until all the completions issued by this stream come out from the
-  // gRPC completion queue. Once they do, it is safe to delete this `GrpcStream`
-  // (thus releasing `grpc::ClientContext`). This function should only be called
-  // during the stream finish.
-  //
-  // Important: before calling this function, the caller must be sure that any
-  // pending completions on the gRPC completion queue will come back quickly
-  // (either because the call has failed, or because the call has been
-  // canceled). Otherwise, this function will block indefinitely.
-  void FastFinishCompletionsBlocking();
+  // Blocks until `deadline` for all completions issued by this stream to come
+  // off the gRPC completion queue. Returns true if all completions drained; if
+  // `deadline` expires, clears `completions_` while each pending
+  // `GrpcCompletion` retains `call_state_` until gRPC eventually pops it.
+  bool FastFinishCompletionsBlocking(
+      std::chrono::steady_clock::time_point deadline);
 
-  // gRPC requires the `context_` and `call_` objects to be valid until the last
-  // gRPC operation associated with this stream finishes. Note that
-  // `grpc::ClientContext` is _not_ reference-counted.
-  //
-  // Important: `call_` has to be destroyed before `context_`, so declaration
-  // order matters here. Despite the unique pointer, `call_` is actually
-  // a non-owning handle, and the memory it refers to (part of a gRPC memory
-  // arena) will be released once `context_` (which is owning) is released.
-  std::unique_ptr<grpc::ClientContext> context_;
-  std::unique_ptr<grpc::GenericClientAsyncReaderWriter> call_;
+  void HandleDrainTimeout(GrpcConnection* connection, bool post_finish);
+
+  std::shared_ptr<CallState> call_state_;
 
   std::shared_ptr<util::AsyncQueue> worker_queue_;
   GrpcConnection* grpc_connection_ = nullptr;
+  std::chrono::milliseconds fast_finish_timeout_{kDefaultFastFinishTimeout};
 
   GrpcStreamObserver* observer_ = nullptr;
   internal::BufferedWriter buffered_writer_;
@@ -260,6 +269,8 @@ class GrpcStream : public GrpcCall {
 
   // gRPC asserts that a call is finished exactly once.
   bool is_grpc_call_finished_ = false;
+  // Set when draining completions times out and gRPC still owns pending ops.
+  bool is_detached_ = false;
 };
 
 }  // namespace remote

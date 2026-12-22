@@ -28,9 +28,11 @@ using util::AsyncQueue;
 std::shared_ptr<GrpcCompletion> GrpcCompletion::Create(
     Type type,
     const std::shared_ptr<util::AsyncQueue>& worker_queue,
-    Callback&& callback) {
+    Callback&& callback,
+    std::shared_ptr<void> retained_resource) {
   // Construct in two steps to use the private constructor.
-  GrpcCompletion partial(type, worker_queue, std::move(callback));
+  GrpcCompletion partial(type, worker_queue, std::move(callback),
+                         std::move(retained_resource));
   auto completion = std::make_shared<GrpcCompletion>(std::move(partial));
 
   // Prepare the `GrpcCompletion` for submission to gRPC.
@@ -45,8 +47,12 @@ std::shared_ptr<GrpcCompletion> GrpcCompletion::Create(
 GrpcCompletion::GrpcCompletion(
     Type type,
     const std::shared_ptr<util::AsyncQueue>& worker_queue,
-    Callback&& callback)
-    : worker_queue_{worker_queue}, callback_{std::move(callback)}, type_{type} {
+    Callback&& callback,
+    std::shared_ptr<void> retained_resource)
+    : retained_resource_{std::move(retained_resource)},
+      worker_queue_{worker_queue},
+      callback_{std::move(callback)},
+      type_{type} {
 }
 
 void GrpcCompletion::Cancel() {
@@ -58,19 +64,12 @@ void GrpcCompletion::Cancel() {
   // called.
 }
 
-void GrpcCompletion::WaitUntilOffQueue() {
-  worker_queue_->VerifyIsCurrentQueue();
-
-  EnsureValidFuture();
-  off_queue_future_.wait();
-}
-
 std::future_status GrpcCompletion::WaitUntilOffQueue(
-    std::chrono::milliseconds timeout) {
+    std::chrono::steady_clock::time_point deadline) {
   worker_queue_->VerifyIsCurrentQueue();
 
   EnsureValidFuture();
-  return off_queue_future_.wait_for(timeout);
+  return off_queue_future_.wait_until(deadline);
 }
 
 void GrpcCompletion::EnsureValidFuture() {

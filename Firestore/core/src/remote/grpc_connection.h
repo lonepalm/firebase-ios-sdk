@@ -91,6 +91,7 @@ class GrpcConnection {
 
   void Register(GrpcCall* call);
   void Unregister(GrpcCall* call);
+  void ResetChannel();
 
   static void SetClientLanguage(std::string language_token);
 
