@@ -16,11 +16,14 @@
 
 #include "Firestore/core/src/remote/grpc_unary_call.h"
 
+#include <chrono>
 #include <utility>
 
 #include "Firestore/core/src/remote/grpc_connection.h"
 #include "Firestore/core/src/remote/grpc_util.h"
+#include "Firestore/core/src/remote/retro_diagnostics.h"
 #include "Firestore/core/src/util/hard_assert.h"
+#include "Firestore/core/src/util/log.h"
 #include "Firestore/core/src/util/statusor.h"
 
 namespace firebase {
@@ -37,9 +40,8 @@ GrpcUnaryCall::GrpcUnaryCall(
     const std::shared_ptr<util::AsyncQueue>& worker_queue,
     GrpcConnection* grpc_connection,
     const grpc::ByteBuffer& request)
-    : context_{std::move(context)},
-      call_{std::move(call)},
-      request_{request},
+    : call_state_{std::make_shared<CallState>(
+          CallState{request, std::move(context), std::move(call)})},
       worker_queue_{worker_queue},
       grpc_connection_{grpc_connection} {
   grpc_connection_->Register(this);
@@ -53,7 +55,7 @@ GrpcUnaryCall::~GrpcUnaryCall() {
 
 void GrpcUnaryCall::Start(Callback&& callback) {
   callback_ = std::move(callback);
-  call_->StartCall();
+  call_state_->call->StartCall();
 
   // For lifetime details, see `GrpcCompletion` class comment.
   finish_completion_ = GrpcCompletion::Create(
@@ -72,10 +74,12 @@ void GrpcUnaryCall::Start(Callback&& callback) {
         }
         // This `GrpcUnaryCall`'s lifetime might have been ended by the
         // callback.
-      });
+      },
+      call_state_);
 
-  call_->Finish(finish_completion_->message(), finish_completion_->status(),
-                finish_completion_.get());
+  call_state_->call->Finish(finish_completion_->message(),
+                            finish_completion_->status(),
+                            finish_completion_.get());
 }
 
 void GrpcUnaryCall::FinishImmediately() {
@@ -90,17 +94,41 @@ void GrpcUnaryCall::FinishAndNotify(const util::Status& status) {
 }
 
 void GrpcUnaryCall::Shutdown() {
+  GrpcConnection* connection = grpc_connection_;
   MaybeUnregister();
   if (!finish_completion_) {
     // Nothing to cancel.
     return;
   }
 
-  context_->TryCancel();
+  call_state_->context->TryCancel();
 
   finish_completion_->Cancel();
-  // This function blocks.
-  finish_completion_->WaitUntilOffQueue();
+  // Bound the wait so a wedged gRPC completion cannot deadlock `worker_queue_`.
+  // `finish_completion_` retains `call_state_`, so releasing this wrapper on
+  // timeout keeps gRPC's context/call/request alive until the tag eventually
+  // drains.
+  const auto deadline =
+      std::chrono::steady_clock::now() + fast_finish_timeout_;
+  if (finish_completion_->WaitUntilOffQueue(deadline) !=
+      std::future_status::ready) {
+    is_detached_ = true;
+    LOG_WARN(
+        "GrpcUnaryCall('%x'): timed out waiting for completion to leave gRPC "
+        "queue; detaching stuck call state",
+        this);
+    if (const auto generation = DiagnosticGeneration()) {
+      EmitDiagnostic(
+          generation, "stream", "unary_shutdown_timeout",
+          {
+              {"schema_version", 3},
+              {"timeout_ms", static_cast<double>(fast_finish_timeout_.count())},
+          });
+    }
+    if (connection) {
+      connection->ResetChannel();
+    }
+  }
   finish_completion_.reset();
 }
 
@@ -112,7 +140,10 @@ void GrpcUnaryCall::MaybeUnregister() {
 }
 
 GrpcCall::Metadata GrpcUnaryCall::GetResponseHeaders() const {
-  return context_->GetServerInitialMetadata();
+  if (is_detached_) {
+    return {};
+  }
+  return call_state_->context->GetServerInitialMetadata();
 }
 
 }  // namespace remote

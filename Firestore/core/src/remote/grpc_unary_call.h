@@ -17,6 +17,7 @@
 #ifndef FIRESTORE_CORE_SRC_REMOTE_GRPC_UNARY_CALL_H_
 #define FIRESTORE_CORE_SRC_REMOTE_GRPC_UNARY_CALL_H_
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -65,9 +66,11 @@ class GrpcUnaryCall : public GrpcCall {
    * If the call is in progress, attempts to finish the call early, effectively
    * cancelling it; otherwise, it's a no-op. Cancellation is done on best-effort
    * basis; however:
-   * - the call is guaranteed to be finished when this function returns;
-   * - this function is blocking but should be done very fast (order of
-   *   milliseconds).
+   * - the wrapper is detached and safe to destroy when this function returns
+   *   (if the underlying gRPC completion fails to drain within the fast-finish
+   *   deadline, the completion retains the underlying call state until gRPC
+   *   eventually pops it);
+   * - this function blocks up to the fast-finish deadline (normally milliseconds).
    *
    * If this function succeeds in cancelling the call, the callback will not be
    * invoked.
@@ -86,24 +89,36 @@ class GrpcUnaryCall : public GrpcCall {
 
   /** For tests only */
   grpc::ClientContext* context() override {
-    return context_.get();
+    return call_state_->context.get();
+  }
+
+  void SetFastFinishTimeoutForTesting(std::chrono::milliseconds timeout) {
+    fast_finish_timeout_ = timeout;
   }
 
  private:
+  struct CallState {
+    // Important: `call` must be destroyed before `context`, and `request`
+    // outlives both (reverse declaration order).
+    grpc::ByteBuffer request;
+    std::unique_ptr<grpc::ClientContext> context;
+    std::unique_ptr<grpc::GenericClientAsyncResponseReader> call;
+  };
+
   void Shutdown();
   void MaybeUnregister();
 
-  // See comments in `GrpcStream` on lifetime issues for gRPC objects.
-  std::unique_ptr<grpc::ClientContext> context_;
-  std::unique_ptr<grpc::GenericClientAsyncResponseReader> call_;
-  // Stored to avoid lifetime issues with gRPC.
-  grpc::ByteBuffer request_;
+  // Shared with `finish_completion_` so gRPC objects stay valid even if
+  // `Shutdown` times out waiting for a wedged completion to leave the queue.
+  std::shared_ptr<CallState> call_state_;
 
   std::shared_ptr<util::AsyncQueue> worker_queue_;
   GrpcConnection* grpc_connection_ = nullptr;
+  std::chrono::milliseconds fast_finish_timeout_{kDefaultFastFinishTimeout};
 
   std::shared_ptr<GrpcCompletion> finish_completion_;
   Callback callback_;
+  bool is_detached_ = false;
 };
 
 }  // namespace remote

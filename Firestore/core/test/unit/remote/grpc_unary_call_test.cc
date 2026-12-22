@@ -16,6 +16,7 @@
 
 #include "Firestore/core/src/remote/grpc_unary_call.h"
 
+#include <chrono>
 #include <initializer_list>
 #include <memory>
 
@@ -71,6 +72,9 @@ class GrpcUnaryCallTest : public testing::Test {
   }
   void KeepPollingGrpcQueue() {
     tester.KeepPollingGrpcQueue();
+  }
+  void ShutdownGrpcQueue() {
+    tester.ShutdownGrpcQueue();
   }
 
   std::shared_ptr<AsyncQueue> worker_queue;
@@ -163,6 +167,55 @@ TEST_F(GrpcUnaryCallTest, CallbackCanDestroyCallOnError) {
   EXPECT_NE(call, nullptr);
   EXPECT_NO_THROW(ForceFinish({{Type::Finish, error_status}}));
   EXPECT_EQ(call, nullptr);
+}
+
+TEST_F(GrpcUnaryCallTest,
+       FinishImmediatelyTimesOutWithoutBlockingWhenQueueIsStuck) {
+  worker_queue->EnqueueBlocking([&] {
+    call->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    StartCall();
+  });
+
+  // Do not poll `grpc_queue_`: shutdown must time out without deadlocking
+  // `worker_queue`, and destroying `call` while the Finish completion is still
+  // queued must stay safe when it eventually drains.
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_NO_THROW(call->FinishImmediately());
+    EXPECT_TRUE(call->GetResponseHeaders().empty());
+    call.reset();
+  });
+
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
+  EXPECT_FALSE(status.has_value());
+}
+
+TEST_F(GrpcUnaryCallTest,
+       FinishAndNotifyTimesOutAndCallbackReadsHeadersAndDestroysCall) {
+  bool headers_empty = false;
+  worker_queue->EnqueueBlocking([&] {
+    call->SetFastFinishTimeoutForTesting(std::chrono::milliseconds(20));
+    call->Start([&](const StatusOr<grpc::ByteBuffer>& result) {
+      status = result.status();
+      headers_empty = call->GetResponseHeaders().empty();
+      call.reset();
+    });
+  });
+
+  worker_queue->EnqueueBlocking([&] {
+    EXPECT_NO_THROW(
+        call->FinishAndNotify(Status{Error::kErrorUnavailable, ""}));
+    EXPECT_EQ(call, nullptr);
+  });
+
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(status.value().code(), Error::kErrorUnavailable);
+  EXPECT_TRUE(headers_empty);
+
+  KeepPollingGrpcQueue();
+  worker_queue->EnqueueBlocking([&] { ShutdownGrpcQueue(); });
+  worker_queue->EnqueueBlocking([] {});
 }
 
 }  // namespace remote

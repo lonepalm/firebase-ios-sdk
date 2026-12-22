@@ -31,6 +31,8 @@ namespace firebase {
 namespace firestore {
 namespace remote {
 
+inline constexpr std::chrono::milliseconds kDefaultFastFinishTimeout(1000);
+
 /**
  * A completion for a gRPC asynchronous operation that runs an arbitrary
  * callback.
@@ -77,7 +79,8 @@ class GrpcCompletion : public std::enable_shared_from_this<GrpcCompletion> {
   static std::shared_ptr<GrpcCompletion> Create(
       Type type,
       const std::shared_ptr<util::AsyncQueue>& worker_queue,
-      Callback&& callback);
+      Callback&& callback,
+      std::shared_ptr<void> retained_resource);
 
   /**
    * Marks the `GrpcCompletion` as having come back from the gRPC completion
@@ -95,11 +98,10 @@ class GrpcCompletion : public std::enable_shared_from_this<GrpcCompletion> {
 
   /**
    * Blocks until the `GrpcCompletion` comes back from the gRPC completion
-   * queue. It is important to only call this function when the `GrpcCompletion`
-   * is sure to come back from the queue quickly.
+   * queue or `deadline` expires.
    */
-  void WaitUntilOffQueue();
-  std::future_status WaitUntilOffQueue(std::chrono::milliseconds timeout);
+  std::future_status WaitUntilOffQueue(
+      std::chrono::steady_clock::time_point deadline);
 
   grpc::ByteBuffer* message() {
     return &message_;
@@ -121,9 +123,15 @@ class GrpcCompletion : public std::enable_shared_from_this<GrpcCompletion> {
  private:
   GrpcCompletion(Type type,
                  const std::shared_ptr<util::AsyncQueue>& worker_queue,
-                 Callback&& callback);
+                 Callback&& callback,
+                 std::shared_ptr<void> retained_resource);
 
   void EnsureValidFuture();
+
+  // Optional owner token (e.g. a gRPC call's ClientContext + call handle) kept
+  // alive until this completion leaves the gRPC queue and is destroyed.
+  // Declared first so it is destroyed last.
+  std::shared_ptr<void> retained_resource_;
 
   std::shared_ptr<util::AsyncQueue> worker_queue_;
   Callback callback_;

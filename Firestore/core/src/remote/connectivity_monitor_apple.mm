@@ -58,6 +58,10 @@ static NSMutableArray<FSTLifecycleObserver>* lifecycleObservers;
   lifecycleObservers = [NSMutableArray array];
   NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
   [center addObserver:self
+             selector:@selector(didFinishLaunching:)
+                 name:UIApplicationDidFinishLaunchingNotification
+               object:nil];
+  [center addObserver:self
              selector:@selector(transition:)
                  name:UIApplicationDidEnterBackgroundNotification
                object:nil];
@@ -67,9 +71,26 @@ static NSMutableArray<FSTLifecycleObserver>* lifecycleObservers;
                object:nil];
 }
 
++ (void)didFinishLaunching:(NSNotification*)notification {
+  // Apps cold-launched directly into the background (silent push, background
+  // fetch, etc.) never receive UIApplicationDidEnterBackgroundNotification.
+  // Inspect notification.object rather than +sharedApplication to stay
+  // extension-API-safe.
+  id app = notification.object;
+  if (![app respondsToSelector:@selector(applicationState)] ||
+      [(UIApplication*)app applicationState] != UIApplicationStateBackground) {
+    return;
+  }
+  [self recordTransitionToBackground:YES];
+}
+
 + (void)transition:(NSNotification*)notification {
   BOOL background =
       [notification.name isEqual:UIApplicationDidEnterBackgroundNotification];
+  [self recordTransitionToBackground:background];
+}
+
++ (void)recordTransitionToBackground:(BOOL)background {
   @synchronized(self) {
     double now =
         static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9;

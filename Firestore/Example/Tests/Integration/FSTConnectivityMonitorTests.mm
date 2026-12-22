@@ -102,6 +102,15 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
 
 }  // namespace
 
+#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_VISION
+@interface FSTFakeLaunchApplication : NSObject
+@property(nonatomic, assign) UIApplicationState applicationState;
+@end
+
+@implementation FSTFakeLaunchApplication
+@end
+#endif
+
 @interface FSTConnectivityMonitorTests : XCTestCase
 @end
 
@@ -263,6 +272,119 @@ std::unique_ptr<ConnectivityMonitorApple> MakeMonitorAndWaitForInitialStatus(
   queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 1); });
   [self waitForExpectations:@[ foreground ] timeout:2];
   firebase::firestore::remote::SetConnectivityDiagnosticHandler(nil);
+  DestroyOnQueue(monitor, queue);
+}
+
+- (void)testBackgroundColdLaunchMarksBackgroundAndNotifiesAfterLongBackground {
+  auto queue = MakeWorkerQueue("test_background_cold_launch_long");
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  FSTFakeLaunchApplication* backgroundApp = [[FSTFakeLaunchApplication alloc] init];
+  backgroundApp.applicationState = UIApplicationStateBackground;
+
+  // Test both a monitor created before DidFinishLaunching (e.g. inside
+  // didFinishLaunchingWithOptions:) and one created after it. Keep the network
+  // path unchanged to isolate duration-based foreground restart.
+  auto earlyMonitor = MakeMonitorOnQueue(queue, false);
+  std::unique_ptr<ConnectivityMonitorApple> lateMonitor;
+  int earlyCallbacks = 0;
+  int lateCallbacks = 0;
+  @try {
+    [center postNotificationName:UIApplicationDidFinishLaunchingNotification object:backgroundApp];
+    lateMonitor = MakeMonitorOnQueue(queue, false);
+
+    queue->EnqueueBlocking([&] {
+      earlyMonitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      lateMonitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      earlyMonitor->AddCallback([&](NetworkStatus) { ++earlyCallbacks; });
+      lateMonitor->AddCallback([&](NetworkStatus) { ++lateCallbacks; });
+
+      earlyMonitor->RewindBackgroundEntryForTesting(20.0);
+      lateMonitor->RewindBackgroundEntryForTesting(20.0);
+    });
+
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    queue->EnqueueBlocking([&] {
+      XCTAssertEqual(earlyCallbacks, 1);
+      XCTAssertEqual(lateCallbacks, 1);
+    });
+  } @finally {
+    // Ensure shared FSTConnectivityLifecycle background state is cleared even on failure.
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    if (lateMonitor) {
+      DestroyOnQueue(lateMonitor, queue);
+    }
+    DestroyOnQueue(earlyMonitor, queue);
+  }
+}
+
+- (void)testBackgroundColdLaunchImmediateForegroundSkipsWhenPathUnchanged {
+  // Scene-based apps report UIApplicationStateBackground at DidFinishLaunching
+  // and immediately receive WillEnterForeground; with unchanged network and
+  // <15s elapsed, no extra reconnect should fire.
+  auto queue = MakeWorkerQueue("test_background_cold_launch_immediate_fg");
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  FSTFakeLaunchApplication* backgroundApp = [[FSTFakeLaunchApplication alloc] init];
+  backgroundApp.applicationState = UIApplicationStateBackground;
+
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  int callbacks = 0;
+  @try {
+    [center postNotificationName:UIApplicationDidFinishLaunchingNotification object:backgroundApp];
+    queue->EnqueueBlocking([&] {
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      monitor->AddCallback([&](NetworkStatus) { ++callbacks; });
+    });
+
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 0); });
+  } @finally {
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    DestroyOnQueue(monitor, queue);
+  }
+}
+
+- (void)testBackgroundColdLaunchDefersPathChangeUntilForeground {
+  auto queue = MakeWorkerQueue("test_background_cold_launch_path_change");
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  FSTFakeLaunchApplication* backgroundApp = [[FSTFakeLaunchApplication alloc] init];
+  backgroundApp.applicationState = UIApplicationStateBackground;
+
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  int callbacks = 0;
+  @try {
+    [center postNotificationName:UIApplicationDidFinishLaunchingNotification object:backgroundApp];
+    queue->EnqueueBlocking([&] {
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+      monitor->AddCallback([&](NetworkStatus) { ++callbacks; });
+      monitor->SimulatePathUpdateForTesting(NetworkStatus::AvailableViaCellular);
+      XCTAssertEqual(callbacks, 0);
+    });
+
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 1); });
+  } @finally {
+    [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+    DestroyOnQueue(monitor, queue);
+  }
+}
+
+- (void)testInactiveColdLaunchDoesNotMarkBackground {
+  auto queue = MakeWorkerQueue("test_inactive_cold_launch");
+  NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+  FSTFakeLaunchApplication* inactiveApp = [[FSTFakeLaunchApplication alloc] init];
+  inactiveApp.applicationState = UIApplicationStateInactive;
+
+  [center postNotificationName:UIApplicationDidFinishLaunchingNotification object:inactiveApp];
+  auto monitor = MakeMonitorOnQueue(queue, false);
+  int callbacks = 0;
+  queue->EnqueueBlocking([&] {
+    monitor->SimulatePathUpdateForTesting(NetworkStatus::Available);
+    monitor->AddCallback([&](NetworkStatus) { ++callbacks; });
+    monitor->RewindBackgroundEntryForTesting(20.0);
+  });
+
+  [center postNotificationName:UIApplicationWillEnterForegroundNotification object:nil];
+  queue->EnqueueBlocking([&] { XCTAssertEqual(callbacks, 0); });
   DestroyOnQueue(monitor, queue);
 }
 
