@@ -27,6 +27,7 @@
 #import "FirebaseCore/Tests/Unit/FIRTestCase.h"
 #import "FirebaseCore/Tests/Unit/FIRTestComponents.h"
 
+#import <objc/runtime.h>
 #import <GoogleUtilities/GULAppEnvironmentUtil.h>
 #import "FirebaseCore/Extension/FIRAppInternal.h"
 #import "FirebaseCore/Extension/FIRComponentType.h"
@@ -806,6 +807,50 @@ NSString *const kFIRTestAppName2 = @"test-app-name-2";
   OCMReject([configurationMock setAnalyticsCollectionEnabled:NO persistSetting:YES]);
   OCMReject([configurationMock setAnalyticsCollectionEnabled:NO persistSetting:NO]);
   [app setDataCollectionDefaultEnabled:NO];
+}
+
+static NSInteger gTestFIRAnalyticsStartCount = 0;
+static void testFIRAnalyticsStart(id self, SEL _cmd, id configuration, id options) {
+  gTestFIRAnalyticsStartCount += 1;
+}
+
+- (void)testConfigureSkipsAnalyticsWhenDeactivated {
+  Class existingClass = NSClassFromString(@"FIRAnalytics");
+  Class fakeAnalyticsClass = nil;
+  if (existingClass == nil) {
+    fakeAnalyticsClass = objc_allocateClassPair([NSObject class], "FIRAnalytics", 0);
+    Class metaClass = object_getClass(fakeAnalyticsClass);
+    class_addMethod(metaClass, NSSelectorFromString(@"startWithConfiguration:options:"),
+                    (IMP)testFIRAnalyticsStart, "v@:@@");
+    objc_registerClassPair(fakeAnalyticsClass);
+  }
+
+  id bundleMock = OCMPartialMock([NSBundle mainBundle]);
+  @try {
+    // 1. Deactivated in Info.plist -> configureCore must not start FIRAnalytics.
+    gTestFIRAnalyticsStartCount = 0;
+    OCMStub([bundleMock infoDictionary]).andReturn(@{@"FIREBASE_ANALYTICS_COLLECTION_DEACTIVATED" : @YES});
+    FIROptions *deactivatedOptions = [self appOptions];
+    XCTAssertTrue(deactivatedOptions.isAnalyticsCollectionDeactivated);
+    [FIRApp configureWithOptions:deactivatedOptions];
+    XCTAssertEqual(gTestFIRAnalyticsStartCount, 0);
+
+    // 2. Not deactivated -> configureCore starts FIRAnalytics for the default app.
+    [FIRApp resetApps];
+    [bundleMock stopMocking];
+    bundleMock = OCMPartialMock([NSBundle mainBundle]);
+    OCMStub([bundleMock infoDictionary]).andReturn(@{});
+    gTestFIRAnalyticsStartCount = 0;
+    FIROptions *activeOptions = [self appOptions];
+    XCTAssertFalse(activeOptions.isAnalyticsCollectionDeactivated);
+    [FIRApp configureWithOptions:activeOptions];
+    XCTAssertEqual(gTestFIRAnalyticsStartCount, 1);
+  } @finally {
+    [bundleMock stopMocking];
+    if (fakeAnalyticsClass != nil) {
+      objc_disposeClassPair(fakeAnalyticsClass);
+    }
+  }
 }
 
 #pragma mark - Internal Methods

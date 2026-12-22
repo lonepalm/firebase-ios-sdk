@@ -345,7 +345,10 @@ static FIRApp *sDefaultApp;
 
   // Initialize the Analytics once there is a valid options under default app. Analytics should
   // always initialize first by itself before the other SDKs.
-  if ([self.name isEqualToString:kFIRDefaultAppName]) {
+  // Skip starting Analytics completely when permanently deactivated in Info.plist so
+  // GoogleAppMeasurement does not open SQLite or touch StoreKit in app extensions.
+  if ([self.name isEqualToString:kFIRDefaultAppName] &&
+      ![_options isAnalyticsCollectionDeactivated]) {
     Class firAnalyticsClass = NSClassFromString(@"FIRAnalytics");
     if (firAnalyticsClass) {
 #pragma clang diagnostic push

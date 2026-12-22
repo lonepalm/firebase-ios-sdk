@@ -283,6 +283,31 @@ NSString *const kFPRMockInstallationId = @"mockId";
   XCTAssertNil(provider);
 }
 
+- (void)testSkipsRegistrationWhenPerformanceCollectionDeactivated {
+  id bundleMock = OCMPartialMock([NSBundle mainBundle]);
+  OCMStub([bundleMock infoDictionary])
+      .andReturn(@{@"firebase_performance_collection_deactivated" : @YES});
+  id appMock = OCMClassMock([FIRApp class]);
+  OCMStub([appMock isDefaultApp]).andReturn(YES);
+  id containerMock = OCMClassMock([FIRComponentContainer class]);
+  OCMStub([containerMock app]).andReturn(appMock);
+  @try {
+    NSArray<FIRComponent *> *components =
+        [(id<FIRLibrary>)[FPRClient class] componentsToRegister];
+    XCTAssertEqual(components.count, 1);
+    FIRComponent *component = components.firstObject;
+
+    BOOL isCacheable = NO;
+    id instance = component.creationBlock(containerMock, &isCacheable);
+    XCTAssertNil(instance);
+    XCTAssertFalse(isCacheable);
+  } @finally {
+    [containerMock stopMocking];
+    [appMock stopMocking];
+    [bundleMock stopMocking];
+  }
+}
+
 #pragma mark - Helpers
 
 - (FIROptions *)fakeOptions {

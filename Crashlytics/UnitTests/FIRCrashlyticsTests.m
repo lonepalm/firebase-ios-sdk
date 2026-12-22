@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #import <XCTest/XCTest.h>
+#import <GoogleUtilities/GULAppEnvironmentUtil.h>
+#import <OCMock/OCMock.h>
 
 #if __has_include(<FBLPromises/FBLPromises.h>)
 #import <FBLPromises/FBLPromises.h>
@@ -859,6 +861,35 @@
   XCTAssertEqual(self.onDemandModel.callCount, 0);
   XCTAssertNil([self userKeyValues][@"dropped-key"]);
   XCTAssertNil([self internalKeyValues][FIRCLSUserIdentifierKey]);
+}
+
+- (void)testSkipsComponentRegistrationInAppExtensionWhenCollectionDisabled {
+  id envMock = OCMClassMock([GULAppEnvironmentUtil class]);
+  OCMStub([envMock isAppExtension]).andReturn(YES);
+  id bundleMock = OCMPartialMock([NSBundle mainBundle]);
+  OCMStub([bundleMock infoDictionary]).andReturn(@{@"FirebaseCrashlyticsCollectionEnabled" : @NO});
+
+  @try {
+    NSArray<FIRComponent *> *components =
+        [(id<FIRLibrary>)[FIRCrashlytics class] componentsToRegister];
+    XCTAssertEqual(components.count, 1);
+    FIRComponent *component = components.firstObject;
+
+    id appMock = OCMClassMock([FIRApp class]);
+    OCMStub([appMock isDefaultApp]).andReturn(YES);
+    id containerMock = OCMClassMock([FIRComponentContainer class]);
+    OCMStub([containerMock app]).andReturn(appMock);
+
+    BOOL isCacheable = NO;
+    id instance = component.creationBlock(containerMock, &isCacheable);
+    XCTAssertNil(instance);
+    XCTAssertFalse(isCacheable);
+    [containerMock stopMocking];
+    [appMock stopMocking];
+  } @finally {
+    [bundleMock stopMocking];
+    [envMock stopMocking];
+  }
 }
 
 @end

@@ -20,6 +20,12 @@ internal import FirebaseCoreExtension
 internal import FirebaseInstallations
 internal import GoogleDataTransport
 
+#if SWIFT_PACKAGE
+  internal import GoogleUtilities_Environment
+#else
+  internal import GoogleUtilities
+#endif // SWIFT_PACKAGE
+
 private enum GoogleDataTransportConfig {
   static let sessionsLogSource = "1974"
   static let sessionsTarget = GDTCORTarget.FLL
@@ -321,6 +327,16 @@ private enum GoogleDataTransportConfig {
                       instantiationTiming: .alwaysEager) { container, isCacheable in
         // Sessions SDK only works for the default app
         guard let app = container.app, app.isDefaultApp else { return nil }
+        if GULAppEnvironmentUtil.isAppExtension() {
+          let info = Bundle.main.infoDictionary
+          let crashlyticsDisabled =
+            (info?["FirebaseCrashlyticsCollectionEnabled"] as? NSNumber)?.boolValue == false
+          let perfDeactivated =
+            (info?["firebase_performance_collection_deactivated"] as? NSNumber)?.boolValue == true
+          if crashlyticsDisabled && perfDeactivated {
+            return nil
+          }
+        }
         isCacheable.pointee = true
         let installations = Installations.installations(app: app)
         return self.init(appID: app.options.googleAppID, installations: installations)
