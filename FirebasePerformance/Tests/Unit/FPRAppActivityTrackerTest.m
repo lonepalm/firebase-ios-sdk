@@ -16,7 +16,9 @@
 
 #import "FirebasePerformance/Sources/AppActivity/FPRAppActivityTracker.h"
 #import "FirebasePerformance/Sources/Configurations/FPRConfigurations.h"
+#import "FirebasePerformance/Sources/FPRClient+Private.h"
 #import "FirebasePerformance/Sources/Public/FirebasePerformance/FIRPerformance.h"
+#import "FirebasePerformance/Sources/Timer/FIRTrace+Internal.h"
 
 #import "FirebasePerformance/Tests/Unit/FPRTestCase.h"
 
@@ -31,6 +33,13 @@
 @interface FPRAppActivityTracker (Tests)
 
 @property(nonatomic) FPRConfigurations *configurations;
+@property(nonatomic) FIRTrace *appStartTrace;
++ (void)startAppStartLaunchTracking;
++ (void)removeAppStartLaunchObservers;
++ (void)setApplicationDidFinishLaunchTime:(nullable NSDate *)date;
+- (instancetype)initAppActivityTracker;
+- (void)appDidBecomeActiveNotification:(nullable NSNotification *)notification;
+- (void)appWillResignActiveNotification:(nullable NSNotification *)notification;
 - (BOOL)isPrewarmAvailable;
 - (BOOL)isAppStartEnabled;
 - (BOOL)isActivePrewarmEnabled;
@@ -261,6 +270,196 @@
 
   OCMStub([mockConfigurations prewarmDetectionMode]).andReturn(PrewarmDetectionModeActivePrewarm);
   XCTAssertTrue([appTracker isActivePrewarmEnabled]);
+}
+
+#pragma mark - App start background launch detection tests
+
+- (void)runAppStartTestWithApplicationState:(UIApplicationState)appState
+                              sceneManifest:(nullable NSDictionary *)sceneManifest
+                            expectAppStart:(BOOL)expectAppStart
+                                     steps:(void (^)(FPRAppActivityTracker *tracker,
+                                                     UIApplication *mockApp))steps {
+  id mockApp = OCMClassMock([UIApplication class]);
+  OCMStub([mockApp sharedApplication]).andReturn(mockApp);
+  OCMStub([mockApp applicationState]).andReturn(appState);
+
+  id mockBundle = OCMPartialMock([NSBundle mainBundle]);
+  OCMStub([mockBundle objectForInfoDictionaryKey:@"UIApplicationSceneManifest"])
+      .andReturn(sceneManifest);
+
+  // FIRTrace's background tracker queries [FPRAppActivityTracker sharedInstance].applicationState.
+  // Stub it to foreground in both positive and negative tests so negative tests only pass when
+  // launch detection itself skips _as (not because a prior test left sharedInstance backgrounded).
+  id mockSharedTracker = OCMPartialMock([FPRAppActivityTracker sharedInstance]);
+  OCMStub([mockSharedTracker applicationState]).andReturn(FPRApplicationStateForeground);
+
+  id mockClient = OCMPartialMock([FPRClient sharedInstance]);
+  OCMStub([mockClient logTrace:[OCMArg any]]).andDo(nil);
+
+  [FPRAppActivityTracker startAppStartLaunchTracking];
+
+  FPRAppActivityTracker *tracker = [[FPRAppActivityTracker alloc] initAppActivityTracker];
+  id mockConfigurations = OCMClassMock([FPRConfigurations class]);
+  OCMStub([mockConfigurations prewarmDetectionMode]).andReturn(PrewarmDetectionModeKeepAll);
+  tracker.configurations = mockConfigurations;
+
+  steps(tracker, mockApp);
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"Drain main queue"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [expectation fulfill];
+  });
+  [self waitForExpectations:@[ expectation ] timeout:2.0];
+
+  id appStartArg = [OCMArg checkWithBlock:^BOOL(FIRTrace *trace) {
+    return [trace.name isEqualToString:kFPRAppStartTraceName];
+  }];
+  if (expectAppStart) {
+    XCTAssertNotNil(tracker.appStartTrace);
+    OCMVerify(times(1), [mockClient logTrace:appStartArg]);
+  } else {
+    XCTAssertNil(tracker.appStartTrace);
+    OCMVerify(never(), [mockClient logTrace:appStartArg]);
+  }
+
+  [FPRAppActivityTracker removeAppStartLaunchObservers];
+  [tracker.activeTrace cancel];
+  [mockClient stopMocking];
+  [mockSharedTracker stopMocking];
+  [mockBundle stopMocking];
+  [mockApp stopMocking];
+}
+
+- (void)testAppStartSkippedForNonSceneBackgroundLaunch {
+  [self runAppStartTestWithApplicationState:UIApplicationStateBackground
+                              sceneManifest:nil
+                             expectAppStart:NO
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                      }];
+}
+
+- (void)testAppStartSkippedWhenBackgroundedBeforeActive {
+  [self runAppStartTestWithApplicationState:UIApplicationStateInactive
+                              sceneManifest:nil
+                             expectAppStart:NO
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidEnterBackgroundNotification
+                                                          object:mockApp];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                      }];
+}
+
+- (void)testAppStartSkippedForDelayedForegroundTransitionAfterSceneBackgroundLaunch {
+  NSDictionary *manifest = @{@"UIApplicationSupportsMultipleScenes" : @NO};
+  [self runAppStartTestWithApplicationState:UIApplicationStateBackground
+                              sceneManifest:manifest
+                             expectAppStart:NO
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        [FPRAppActivityTracker
+                                            setApplicationDidFinishLaunchTime:
+                                                [NSDate dateWithTimeIntervalSinceNow:-3.5]];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationWillEnterForegroundNotification
+                                                          object:mockApp];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                      }];
+}
+
+- (void)testAppStartSkippedForDelayedActivationWithoutForegroundNotification {
+  NSDictionary *manifest = @{@"UIApplicationSupportsMultipleScenes" : @NO};
+  [self runAppStartTestWithApplicationState:UIApplicationStateBackground
+                              sceneManifest:manifest
+                             expectAppStart:NO
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        [FPRAppActivityTracker
+                                            setApplicationDidFinishLaunchTime:
+                                                [NSDate dateWithTimeIntervalSinceNow:-3.5]];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                      }];
+}
+
+- (void)testAppStartLoggedWhenSceneEntersForegroundPromptlyEvenIfLaterActivationSlow {
+  NSDictionary *manifest = @{@"UIApplicationSupportsMultipleScenes" : @NO};
+  [self runAppStartTestWithApplicationState:UIApplicationStateBackground
+                              sceneManifest:manifest
+                             expectAppStart:YES
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        // Foreground transition inside the 3s grace period.
+                                        [FPRAppActivityTracker
+                                            setApplicationDidFinishLaunchTime:
+                                                [NSDate dateWithTimeIntervalSinceNow:-2.5]];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationWillEnterForegroundNotification
+                                                          object:mockApp];
+                                        // Slow UI setup (>3s) before didBecomeActive arrives.
+                                        [FPRAppActivityTracker
+                                            setApplicationDidFinishLaunchTime:
+                                                [NSDate dateWithTimeIntervalSinceNow:-10.0]];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                      }];
+}
+
+- (void)testAppStartLoggedOnceForNormalForegroundLaunchAcrossRepeatedActivations {
+  [self runAppStartTestWithApplicationState:UIApplicationStateInactive
+                              sceneManifest:nil
+                             expectAppStart:YES
+                                      steps:^(FPRAppActivityTracker *tracker,
+                                              UIApplication *mockApp) {
+                                        NSNotificationCenter *center =
+                                            [NSNotificationCenter defaultCenter];
+                                        [center
+                                            postNotificationName:
+                                                UIApplicationDidFinishLaunchingNotification
+                                                          object:mockApp];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                        FIRTrace *firstTrace = tracker.appStartTrace;
+                                        XCTAssertNotNil(firstTrace);
+                                        // Subsequent resign + reactivation must not create or log
+                                        // another _as trace.
+                                        [tracker appWillResignActiveNotification:nil];
+                                        [tracker appDidBecomeActiveNotification:nil];
+                                        XCTAssertEqual(tracker.appStartTrace, firstTrace);
+                                      }];
 }
 
 @end
