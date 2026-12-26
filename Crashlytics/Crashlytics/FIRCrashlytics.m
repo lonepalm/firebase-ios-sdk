@@ -60,6 +60,7 @@
 #import "Interop/Analytics/Public/FIRAnalyticsInterop.h"
 
 #import <GoogleDataTransport/GoogleDataTransport.h>
+#import <GoogleUtilities/GULAppEnvironmentUtil.h>
 
 @import FirebaseSessions;
 @import FirebaseRemoteConfigInterop;
@@ -266,6 +267,17 @@ NSString *const FIRCLSGoogleTransportMappingID = @"1206";
       ^id _Nullable(FIRComponentContainer *container, BOOL *isCacheable) {
     if (!container.app.isDefaultApp) {
       FIRCLSErrorLog(@"Crashlytics must be used with the default Firebase app.");
+      return nil;
+    }
+
+    // In app extensions where Crashlytics collection is disabled in Info.plist, skip eager
+    // initialization so Crashlytics does not spawn Mach exception threads, write session files,
+    // or eagerly resolve Sessions/Analytics/RemoteConfig components.
+    id plistCollectionEnabled =
+        NSBundle.mainBundle.infoDictionary[@"FirebaseCrashlyticsCollectionEnabled"];
+    if ([GULAppEnvironmentUtil isAppExtension] &&
+        [plistCollectionEnabled isKindOfClass:[NSNumber class]] &&
+        ![(NSNumber *)plistCollectionEnabled boolValue]) {
       return nil;
     }
 

@@ -17,6 +17,7 @@
 #import <OCMock/OCMock.h>
 #import <XCTest/XCTest.h>
 
+#import <GoogleUtilities/GULAppEnvironmentUtil.h>
 #import <GoogleUtilities/GULUserDefaults.h>
 #import "FirebaseCore/Extension/FirebaseCoreInternal.h"
 #import "FirebaseInstallations/Source/Library/Private/FirebaseInstallationsInternal.h"
@@ -999,5 +1000,32 @@ extern NSString *const kFIRMessagingFCMTokenFetchAPNSOption;
 
   [self waitForExpectationsWithTimeout:30 handler:nil];
 }
+
+#if !TARGET_OS_WATCH
+- (void)testSkipsComponentRegistrationInAppExtension {
+  id envMock = OCMClassMock([GULAppEnvironmentUtil class]);
+  OCMStub([envMock isAppExtension]).andReturn(YES);
+  id appMock = OCMClassMock([FIRApp class]);
+  OCMStub([appMock isDefaultApp]).andReturn(YES);
+  id containerMock = OCMClassMock([FIRComponentContainer class]);
+  OCMStub([containerMock app]).andReturn(appMock);
+
+  @try {
+    NSArray<FIRComponent *> *components =
+        [(id<FIRLibrary>)[FIRMessaging class] componentsToRegister];
+    XCTAssertEqual(components.count, 1);
+    FIRComponent *component = components.firstObject;
+
+    BOOL isCacheable = NO;
+    id instance = component.creationBlock(containerMock, &isCacheable);
+    XCTAssertNil(instance);
+    XCTAssertFalse(isCacheable);
+  } @finally {
+    [containerMock stopMocking];
+    [appMock stopMocking];
+    [envMock stopMocking];
+  }
+}
+#endif
 
 @end

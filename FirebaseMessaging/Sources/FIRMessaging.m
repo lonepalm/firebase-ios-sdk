@@ -180,6 +180,14 @@ BOOL FIRMessagingIsContextManagerMessage(NSDictionary *message) {
       return nil;
     }
 
+#if !TARGET_OS_WATCH
+    // FCM singleton setup (SQLite RMQ store, reachability, Analytics interop) is not needed in
+    // non-watch app extensions; NotificationServiceExtensions use FIRMessagingExtensionHelper.
+    if ([GULAppEnvironmentUtil isAppExtension]) {
+      return nil;
+    }
+#endif
+
     // Ensure it's cached so it returns the same instance every time messaging is called.
     *isCacheable = YES;
     id<FIRAnalyticsInterop> analytics = FIR_COMPONENT(FIRAnalyticsInterop, container);

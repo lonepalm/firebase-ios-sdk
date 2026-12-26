@@ -65,6 +65,14 @@
       return nil;
     }
 
+    // When permanently deactivated in Info.plist, skip eager initialization so Performance does
+    // not start GoogleDataTransport, run Clearcut cache cleanup, or pull in FirebaseSessions.
+    id deactivated =
+        [NSBundle mainBundle].infoDictionary[@"firebase_performance_collection_deactivated"];
+    if ([deactivated isKindOfClass:[NSNumber class]] && [(NSNumber *)deactivated boolValue]) {
+      return nil;
+    }
+
     id<FIRSessionsProvider> sessions = FIR_COMPONENT(FIRSessionsProvider, container);
 
     NSString *appName = container.app.name;
