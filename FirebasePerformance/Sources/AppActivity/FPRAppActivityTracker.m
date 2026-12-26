@@ -28,9 +28,13 @@
 #import "FirebasePerformance/Sources/Timer/FIRTrace+Private.h"
 
 static NSDate *appStartTime = nil;
-static NSDate *doubleDispatchTime = nil;
 static NSDate *applicationDidFinishLaunchTime = nil;
 static NSTimeInterval gAppStartMaxValidDuration = 60 * 60;  // 60 minutes.
+// Maximum time between didFinishLaunching and foreground transition / activation when a
+// scene-based app reported UIApplicationStateBackground during didFinishLaunching.
+// Heuristic tradeoff: genuine foreground launches taking >3s before entering foreground are
+// dropped, while background launches opened by the user within <=3s can still qualify.
+static const NSTimeInterval gSceneBackgroundLaunchGracePeriod = 3.0;
 static FPRCPUGaugeData *gAppStartCPUGaugeData = nil;
 static FPRMemoryGaugeData *gAppStartMemoryGaugeData = nil;
 static BOOL isActivePrewarm = NO;
@@ -73,8 +77,8 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
 /** Tracks if the gauge metrics are dispatched. */
 @property(nonatomic) BOOL appStartGaugeMetricDispatched;
 
-/** Tracks if app start trace completion logic has been executed. */
-@property(nonatomic) BOOL appStartTraceCompleted;
+/** Tracks if app start trace creation has been attempted. */
+@property(nonatomic) BOOL appStartTraceAttempted;
 
 /** Firebase Performance Configuration object */
 @property(nonatomic) FPRConfigurations *configurations;
@@ -87,24 +91,66 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
 @implementation FPRAppActivityTracker
 
 + (void)load {
-  // This is an approximation of the app start time.
-  appStartTime = [NSDate date];
-
   // When an app is prewarmed, Apple sets env variable ActivePrewarm to 1, then the env variable is
   // deleted after didFinishLaunching
   isActivePrewarm = [NSProcessInfo.processInfo.environment[@"ActivePrewarm"] isEqualToString:@"1"];
 
   gAppStartCPUGaugeData = fprCollectCPUMetric();
   gAppStartMemoryGaugeData = fprCollectMemoryMetric();
+
   [[NSNotificationCenter defaultCenter] addObserver:self
                                            selector:@selector(windowDidBecomeVisible:)
                                                name:UIWindowDidBecomeVisibleNotification
                                              object:nil];
 
-  [[NSNotificationCenter defaultCenter] addObserver:self
-                                           selector:@selector(applicationDidFinishLaunching:)
-                                               name:UIApplicationDidFinishLaunchingNotification
-                                             object:nil];
+  [self startAppStartLaunchTracking];
+}
+
++ (void)startAppStartLaunchTracking {
+  // This is an approximation of the app start time.
+  appStartTime = [NSDate date];
+  applicationDidFinishLaunchTime = nil;
+  sLaunchedInBackgroundState = NO;
+
+  [self removeAppStartLaunchObservers];
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  [center addObserver:self
+             selector:@selector(applicationDidFinishLaunching:)
+                 name:UIApplicationDidFinishLaunchingNotification
+               object:nil];
+
+  [center addObserver:self
+             selector:@selector(applicationWillEnterForegroundBeforeActive:)
+                 name:UIApplicationWillEnterForegroundNotification
+               object:nil];
+
+  [center addObserver:self
+             selector:@selector(applicationDidEnterBackgroundBeforeActive:)
+                 name:UIApplicationDidEnterBackgroundNotification
+               object:nil];
+}
+
++ (void)removeAppStartLaunchObservers {
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  [center removeObserver:self name:UIApplicationDidFinishLaunchingNotification object:nil];
+  [center removeObserver:self name:UIApplicationWillEnterForegroundNotification object:nil];
+  [center removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
+}
+
++ (void)invalidateAppStart {
+  appStartTime = nil;
+  sLaunchedInBackgroundState = NO;
+  [self removeAppStartLaunchObservers];
+}
+
++ (BOOL)isDelayedSceneBackgroundLaunchAtDate:(NSDate *)date {
+  return sLaunchedInBackgroundState && applicationDidFinishLaunchTime != nil &&
+         [date timeIntervalSinceDate:applicationDidFinishLaunchTime] >
+             gSceneBackgroundLaunchGracePeriod;
+}
+
++ (void)setApplicationDidFinishLaunchTime:(nullable NSDate *)date {
+  applicationDidFinishLaunchTime = date;
 }
 
 + (void)windowDidBecomeVisible:(NSNotification *)notification {
@@ -121,24 +167,45 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
 
   UIApplicationState state = [UIApplication sharedApplication].applicationState;
   if (state == UIApplicationStateBackground) {
-    // Check if the app uses the UIScene lifecycle. Scene-based apps (SwiftUI or UIKit with scenes)
-    // connect scenes after didFinishLaunching, so applicationState may report .background even on
-    // normal foreground launches. Non-scene apps report .background reliably.
+    // Scene-based apps (SwiftUI or UIKit with UIApplicationSceneManifest) launch in the
+    // background state until a scene enters the foreground, so .background here may be a
+    // normal foreground launch. Non-scene apps report .background reliably.
     NSDictionary *sceneManifest =
         [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
     if (sceneManifest) {
-      // Scene-based apps may report .background here even on foreground launches
-      // because scenes haven't connected yet. Defer decision to didBecomeActive.
       sLaunchedInBackgroundState = YES;
     } else {
-      // Non-scene app - .background is reliable, invalidate app start.
-      appStartTime = nil;
+      [self invalidateAppStart];
     }
   }
 
   [[NSNotificationCenter defaultCenter] removeObserver:self
                                                   name:UIApplicationDidFinishLaunchingNotification
                                                 object:nil];
+}
+
++ (void)applicationWillEnterForegroundBeforeActive:(NSNotification *)notification {
+  if (!sLaunchedInBackgroundState) {
+    return;
+  }
+  // A prompt foreground transition after didFinishLaunching confirms a normal scene-based
+  // foreground launch even if later UI setup before didBecomeActive is slow.
+  if ([self isDelayedSceneBackgroundLaunchAtDate:[NSDate date]]) {
+    [self invalidateAppStart];
+    FPRLogDebug(
+        kFPRTraceNotCreated,
+        @"Delayed foreground transition after background launch. App start measurement will be "
+        @"skipped.");
+  } else {
+    sLaunchedInBackgroundState = NO;
+  }
+}
+
++ (void)applicationDidEnterBackgroundBeforeActive:(NSNotification *)notification {
+  [self invalidateAppStart];
+  FPRLogDebug(
+      kFPRTraceNotCreated,
+      @"App entered background before becoming active. App start measurement will be skipped.");
 }
 
 + (instancetype)sharedInstance {
@@ -158,7 +225,7 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
   if (self != nil) {
     _applicationState = FPRApplicationStateUnknown;
     _appStartGaugeMetricDispatched = NO;
-    _appStartTraceCompleted = NO;
+    _appStartTraceAttempted = NO;
     _configurations = [FPRConfigurations sharedInstance];
     [self startTrackingNetwork];
   }
@@ -264,37 +331,25 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
 - (void)appDidBecomeActiveNotification:(NSNotification *)notification {
   self.applicationState = FPRApplicationStateForeground;
 
-  static dispatch_once_t onceToken;
-  dispatch_once(&onceToken, ^{
+  BOOL isFirstActivation = !self.appStartTraceAttempted;
+  if (isFirstActivation) {
+    self.appStartTraceAttempted = YES;
+    [FPRAppActivityTracker removeAppStartLaunchObservers];
+
     if (appStartTime == nil) {
       FPRLogDebug(kFPRTraceNotCreated, @"App start trace skipped due to background launch.");
-      return;
+    } else if ([FPRAppActivityTracker isDelayedSceneBackgroundLaunchAtDate:[NSDate date]]) {
+      FPRLogDebug(kFPRTraceNotCreated,
+                  @"Background launch detected. App start measurement will be skipped.");
+    } else {
+      self.appStartTrace = [[FIRTrace alloc] initInternalTraceWithName:kFPRAppStartTraceName];
+      [self.appStartTrace startWithStartTime:appStartTime];
+      [self.appStartTrace startStageNamed:kFPRAppStartStageNameTimeToUI startTime:appStartTime];
+
+      // Start measuring time to first draw on the App start trace.
+      [self.appStartTrace startStageNamed:kFPRAppStartStageNameTimeToFirstDraw];
     }
-
-    // Only applies to scene-based apps where .background at launch may be a false positive.
-    // Distinguish genuine background launches by checking how long ago +load captured appStartTime.
-    // A real foreground launch reaches didBecomeActive within seconds; a background launch that is
-    // later opened by the user will have a much larger gap.
-    NSDictionary *sceneManifest =
-        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
-    if (sLaunchedInBackgroundState && sceneManifest) {
-      NSTimeInterval timeSinceStart = [[NSDate date] timeIntervalSinceDate:appStartTime];
-      // App launched in background so we invalidate the captured app start time
-      // to prevent incorrect measurement when user later opens the app
-      if (timeSinceStart > gAppStartMaxValidDuration) {
-        FPRLogDebug(kFPRTraceNotCreated,
-                    @"Background launch detected. App start measurement will be skipped.");
-        return;
-      }
-    }
-
-    self.appStartTrace = [[FIRTrace alloc] initInternalTraceWithName:kFPRAppStartTraceName];
-    [self.appStartTrace startWithStartTime:appStartTime];
-    [self.appStartTrace startStageNamed:kFPRAppStartStageNameTimeToUI startTime:appStartTime];
-
-    // Start measuring time to first draw on the App start trace.
-    [self.appStartTrace startStageNamed:kFPRAppStartStageNameTimeToFirstDraw];
-  });
+  }
 
   // If ever the app start trace had its life in background stage, do not send the trace.
   if (self.appStartTrace &&
@@ -315,9 +370,8 @@ NSString *const kFPRAppCounterNameActivePrewarm = @"_fsapc";
   self.foregroundSessionTrace = appTrace;
 
   // Start measuring time to make the app interactive on the App start trace.
-  if (!self.appStartTraceCompleted && self.appStartTrace) {
+  if (isFirstActivation && self.appStartTrace) {
     [self.appStartTrace startStageNamed:kFPRAppStartStageNameTimeToUserInteraction];
-    self.appStartTraceCompleted = YES;
 
     // Assumption here is that - the app becomes interactive in the next runloop cycle.
     // It is possible that the app does more things later, but for now we are not measuring that.
